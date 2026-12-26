@@ -1,0 +1,44 @@
+#!/bin/sh
+# Tier 3: install the real bundle on a real Alpine VM, the way the docs say,
+# run a job on it, reboot it and run another. Needs /dev/kvm with nesting.
+#   [IMAGE=/path/to/alpine.qcow2] ci-gate/vm-install.sh dist/mvos-<version>.tar.gz
+set -eu
+cd "$(dirname "$0")/.."
+bundle=$(realpath "${1:?usage: ci-gate/vm-install.sh BUNDLE}")
+image=${IMAGE:-$(ls "$PWD"/.cache/dl/generic_alpine-*.qcow2)}
+net=mvos-vmtest
+gitea=mvos-vmtest-gitea
+vm=mvos-vmtest-host
+gitea_ip=172.30.98.10
+
+cleanup() {
+  [ "${KEEP:-0}" = 1 ] && { echo "containers kept: $gitea $vm"; return; }
+  docker rm -f $vm $gitea >/dev/null 2>&1 || true
+  docker network rm $net >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+docker build -q -t mvos-vmtest -f ci-gate/vm.Dockerfile ci-gate >/dev/null
+docker rm -f $vm $gitea >/dev/null 2>&1 || true
+docker network inspect $net >/dev/null 2>&1 || docker network create --subnet 172.30.98.0/24 $net >/dev/null
+
+docker run -d --name $gitea --network $net --ip $gitea_ip \
+  -e GITEA__security__INSTALL_LOCK=true -e GITEA__database__DB_TYPE=sqlite3 \
+  -e GITEA__server__ROOT_URL=http://$gitea_ip:3000/ -e GITEA__actions__ENABLED=true \
+  gitea/gitea:28.5.0 >/dev/null
+i=0
+until docker exec $gitea curl -sf http://localhost:3000/api/healthz >/dev/null 2>&1; do
+  i=$((i + 1)); [ $i -lt 90 ] || { docker logs $gitea | tail -20; exit 1; }
+  sleep 1
+done
+docker exec -u git $gitea gitea admin user create --username ci --password "e2e-$(head -c12 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
+  --email ci@example.invalid --admin --must-change-password=false >/dev/null
+token=$(docker exec -u git $gitea gitea admin user generate-access-token --username ci --scopes all --raw)
+
+./deploy/fetch.sh
+kernel=$PWD/.cache/dl/$(awk '$1 == "vmlinux-test" {n = split($4, p, "/"); print p[n]}' versions.lock)
+
+docker run --rm --name $vm --network $net --device /dev/kvm \
+  -v "$kernel":/test-vmlinux:ro \
+  -v "$bundle":/bundle.tar.gz:ro -v "$image":/base.qcow2:ro -v "$PWD/ci-gate":/gate:ro \
+  -e GITEA_URL=http://$gitea_ip:3000 -e GITEA_IP=$gitea_ip -e GITEA_TOKEN="$token" \
+  mvos-vmtest bash /gate/vm-install-inner.sh

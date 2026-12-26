@@ -1,0 +1,11 @@
+Files named *.nft in this directory are included at the end of /etc/nftables.nft.
+Apply changes with: rc-service nftables restart && rc-service mvos-controller restart
+
+Let guests reach a private Gitea instance (guests cannot reach the LAN otherwise):
+    add element inet mvos allow4 { 192.168.1.20 . 3000 }
+
+Open the webhook port to the LAN (or to the tunnel host):
+    add element inet mvos wan_tcp { 8080 }
+
+Also block your own public address:
+    add element inet mvos deny4 { 203.0.113.7 }

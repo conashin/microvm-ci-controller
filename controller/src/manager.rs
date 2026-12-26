@@ -1,0 +1,435 @@
+//! The reconcile loop: compare what the platforms need with what is running.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::net;
+use crate::provider::{self, QueuedJob, Runner};
+use crate::runner::{self, Control, RunnerSpec, Shared, Update};
+use crate::scheduler::{self, PoolState};
+use crate::sys::random_hex;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    Starting,
+    Idle,
+    Busy,
+    Stopping,
+}
+
+struct Active {
+    repo: usize,
+    pool: usize,
+    name: String,
+    phase: Phase,
+    /// When the current phase began.
+    since: Instant,
+    provider_id: Option<u64>,
+    control: watch::Sender<Control>,
+}
+
+impl Active {
+    fn set(&mut self, phase: Phase) {
+        if self.phase == phase || self.phase == Phase::Stopping {
+            return;
+        }
+        self.phase = phase;
+        self.since = Instant::now();
+        match phase {
+            Phase::Busy => self.control.send_modify(|c| c.busy = true),
+            Phase::Stopping => self.control.send_modify(|c| c.stop = true),
+            _ => {}
+        }
+    }
+}
+
+struct Builder {
+    control: watch::Sender<Control>,
+    task: JoinHandle<()>,
+    last_needed: Instant,
+}
+
+/// Slow down a pool whose VMs keep failing to start.
+#[derive(Default)]
+struct Backoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+pub struct Manager {
+    shared: Arc<Shared>,
+    runners: BTreeMap<u32, Active>,
+    builders: HashMap<usize, Builder>,
+    backoff: HashMap<(usize, usize), Backoff>,
+    updates_tx: mpsc::Sender<Update>,
+    updates_rx: mpsc::Receiver<Update>,
+    turn: usize,
+}
+
+impl Manager {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        let (updates_tx, updates_rx) = mpsc::channel(256);
+        Self {
+            shared,
+            runners: BTreeMap::new(),
+            builders: HashMap::new(),
+            backoff: HashMap::new(),
+            updates_tx,
+            updates_rx,
+            turn: 0,
+        }
+    }
+
+    pub async fn run(mut self, nudge: Arc<Notify>, shutdown: impl Future<Output = ()>) -> Result<()> {
+        self.delete_stale_registrations().await;
+        let poll = Duration::from_secs(self.shared.cfg.global.poll_seconds);
+        let mut ticker = tokio::time::interval(poll);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => self.reconcile().await,
+                _ = nudge.notified() => self.reconcile().await,
+                Some(update) = self.updates_rx.recv() => {
+                    if self.apply(update) {
+                        // A slot became free: refill it without waiting for the next tick.
+                        self.reconcile().await;
+                    }
+                }
+                _ = &mut shutdown => break,
+            }
+        }
+        self.stop_all().await;
+        Ok(())
+    }
+
+    fn apply(&mut self, update: Update) -> bool {
+        match update {
+            Update::Busy { slot } => {
+                if let Some(a) = self.runners.get_mut(&slot) {
+                    a.set(Phase::Busy);
+                }
+                true
+            }
+            Update::Done { slot, failed } => {
+                if let Some(a) = self.runners.remove(&slot) {
+                    let b = self.backoff.entry((a.repo, a.pool)).or_default();
+                    if failed {
+                        b.failures += 1;
+                        let wait = Duration::from_secs(5u64.saturating_mul(1 << b.failures.min(6)));
+                        b.until = Some(Instant::now() + wait);
+                        tracing::warn!(runner = a.name, "failed; pausing this pool for {}s", wait.as_secs());
+                    } else {
+                        *b = Backoff::default();
+                    }
+                }
+                !failed
+            }
+        }
+    }
+
+    /// Update phases from what the platform reports.
+    fn observe(&mut self, repo: usize, seen: &[Runner]) {
+        for a in self.runners.values_mut().filter(|a| a.repo == repo) {
+            if let Some(r) = seen.iter().find(|r| r.name == a.name) {
+                a.provider_id = Some(r.id);
+                if r.busy {
+                    a.set(Phase::Busy);
+                } else if r.online && a.phase == Phase::Starting {
+                    a.set(Phase::Idle);
+                }
+            }
+        }
+    }
+
+    async fn reconcile(&mut self) {
+        if let Err(e) = net::require_firewall().await {
+            tracing::error!("{e:#}");
+            return;
+        }
+        let shared = self.shared.clone();
+        let g = &shared.cfg.global;
+        // Every time: reloading the firewall forgets it.
+        if let Some((ip, port)) = g.registry_mirror.address()
+            && let Err(e) = net::allow_service(ip, port).await
+        {
+            tracing::warn!("allowing the registry mirror: {e:#}");
+        }
+        let mut queued: Vec<Vec<QueuedJob>> = Vec::new();
+        for (i, client) in shared.clients.iter().enumerate() {
+            match client.runners().await {
+                Ok(seen) => {
+                    self.observe(i, &seen);
+                    self.delete_orphans(i, &seen).await;
+                }
+                Err(e) => tracing::warn!(repo = client.repo, "listing runners: {e:#}"),
+            }
+            queued.push(client.queued_jobs().await.unwrap_or_else(|e| {
+                tracing::warn!(repo = client.repo, "listing queued jobs: {e:#}");
+                Vec::new()
+            }));
+        }
+        self.expire().await;
+        self.builders_tick(&queued);
+
+        // One entry per pool, in configuration order.
+        let mut keys = Vec::new();
+        let mut states = Vec::new();
+        for (ri, repo) in shared.cfg.repos.iter().enumerate() {
+            let mut waiting = vec![0u32; repo.pools.len()];
+            for job in &queued[ri] {
+                if let Some(pi) = repo.pools.iter().position(|p| provider::pool_matches(&p.label, &job.labels)) {
+                    waiting[pi] += 1;
+                }
+            }
+            for (pi, pool) in repo.pools.iter().enumerate() {
+                let count = |phase| {
+                    self.runners.values().filter(|a| a.repo == ri && a.pool == pi && a.phase == phase).count() as u32
+                };
+                keys.push((ri, pi));
+                states.push(PoolState {
+                    min_idle: pool.min_idle,
+                    max: pool.max,
+                    mem_mib: pool.memory_mib as u64,
+                    starting: count(Phase::Starting),
+                    idle: count(Phase::Idle),
+                    busy: count(Phase::Busy),
+                    queued: waiting[pi],
+                });
+            }
+        }
+        // VMs on their way out still hold their memory.
+        let stopping = self.runners.values().filter(|a| a.phase == Phase::Stopping);
+        let (held_count, mut held_mem) = stopping
+            .fold((0u32, 0u64), |(n, m), a| (n + 1, m + shared.cfg.repos[a.repo].pools[a.pool].memory_mib as u64));
+        if let Some(b) = &shared.cfg.builder {
+            held_mem += b.memory_mib as u64 * self.builders.len().max(1) as u64;
+        }
+        self.turn = self.turn.wrapping_add(1);
+        let plan = scheduler::allocate(
+            &states,
+            g.max_runners.saturating_sub(held_count),
+            g.memory_budget_mib.saturating_sub(held_mem),
+            self.turn,
+        );
+        let pressure = plan.iter().any(|a| a.unmet > 0);
+
+        // Retire first so the capacity is available to the starts below.
+        for (k, &(ri, pi)) in keys.iter().enumerate() {
+            let s = states[k];
+            let surplus = (s.starting + s.idle + s.busy).saturating_sub(plan[k].allowed);
+            if surplus > 0 {
+                let delay = Duration::from_secs(if pressure { 0 } else { g.scale_down_delay_seconds });
+                self.retire(ri, pi, surplus, delay, pressure).await;
+            }
+        }
+        for (k, &(ri, pi)) in keys.iter().enumerate() {
+            let s = states[k];
+            let missing = plan[k].allowed.saturating_sub(s.starting + s.idle + s.busy);
+            if self.backoff.get(&(ri, pi)).and_then(|b| b.until).is_some_and(|t| t > Instant::now()) {
+                continue;
+            }
+            for _ in 0..missing {
+                if let Err(e) = self.start(ri, pi) {
+                    tracing::error!("starting a runner: {e:#}");
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, repo: usize, pool: usize) -> Result<()> {
+        let shared = self.shared.clone();
+        let first = shared.first_runner_slot();
+        let Some(slot) = (first..net::MAX_SLOTS).find(|s| !self.runners.contains_key(s)) else {
+            anyhow::bail!("no free slot");
+        };
+        let name = format!("mvos-{}-{slot}-{}", shared.host_id, random_hex(3)?);
+        let (control, receiver) = watch::channel(Control::default());
+        tracing::info!(runner = name, repo = shared.cfg.repos[repo].name, "starting");
+        self.runners.insert(
+            slot,
+            Active {
+                repo,
+                pool,
+                name: name.clone(),
+                phase: Phase::Starting,
+                since: Instant::now(),
+                provider_id: None,
+                control,
+            },
+        );
+        let spec = RunnerSpec { slot, repo, pool, name };
+        tokio::spawn(runner::run(shared, spec, receiver, self.updates_tx.clone()));
+        Ok(())
+    }
+
+    /// Stop up to `count` waiting runners of a pool. Deregistering first means a
+    /// runner that has just accepted a job is left alone.
+    async fn retire(&mut self, repo: usize, pool: usize, count: u32, delay: Duration, include_starting: bool) {
+        let mut candidates: Vec<(Phase, Instant, u32)> = self
+            .runners
+            .iter()
+            .filter(|(_, a)| a.repo == repo && a.pool == pool)
+            .filter(|(_, a)| {
+                (a.phase == Phase::Idle && a.since.elapsed() >= delay)
+                    || (include_starting && a.phase == Phase::Starting)
+            })
+            .map(|(slot, a)| (a.phase, a.since, *slot))
+            .collect();
+        // Not-yet-online runners first, then the longest idle.
+        candidates.sort_by_key(|&(phase, since, _)| (phase != Phase::Starting, since));
+        for (_, _, slot) in candidates.into_iter().take(count as usize) {
+            self.stop_runner(slot).await;
+        }
+    }
+
+    async fn stop_runner(&mut self, slot: u32) {
+        let Some(a) = self.runners.get_mut(&slot) else { return };
+        if let Some(id) = a.provider_id
+            && let Err(e) = self.shared.clients[a.repo].delete_runner(id).await
+        {
+            tracing::info!(runner = a.name, "not retiring (probably busy): {e:#}");
+            return;
+        }
+        tracing::info!(runner = a.name, "retiring");
+        a.set(Phase::Stopping);
+    }
+
+    /// Runners that never came online or have idled for too long are replaced.
+    async fn expire(&mut self) {
+        let g = &self.shared.cfg.global;
+        let start_limit = Duration::from_secs(g.start_timeout_seconds);
+        let idle_limit = Duration::from_secs(g.idle_max_age_minutes * 60);
+        let old: Vec<u32> = self
+            .runners
+            .iter()
+            .filter(|(_, a)| {
+                (a.phase == Phase::Starting && a.since.elapsed() > start_limit)
+                    || (a.phase == Phase::Idle && a.since.elapsed() > idle_limit)
+            })
+            .map(|(slot, _)| *slot)
+            .collect();
+        for slot in old {
+            self.stop_runner(slot).await;
+        }
+    }
+
+    /// Keep a repo's builder up while it has work, stop it after a quiet spell.
+    fn builders_tick(&mut self, queued: &[Vec<QueuedJob>]) {
+        let Some(cfg) = self.shared.cfg.builder.clone() else { return };
+        self.builders.retain(|_, b| !b.task.is_finished());
+        for repo in 0..self.shared.cfg.repos.len() {
+            let needed =
+                !queued[repo].is_empty() || self.runners.values().any(|a| a.repo == repo && a.phase == Phase::Busy);
+            match self.builders.get_mut(&repo) {
+                Some(b) if needed => b.last_needed = Instant::now(),
+                Some(b) if b.last_needed.elapsed() > Duration::from_secs(cfg.idle_timeout_minutes * 60) => {
+                    b.control.send_modify(|c| c.stop = true);
+                }
+                None if needed => {
+                    let used: u64 = self
+                        .runners
+                        .values()
+                        .map(|a| self.shared.cfg.repos[a.repo].pools[a.pool].memory_mib as u64)
+                        .sum::<u64>()
+                        + cfg.memory_mib as u64 * (self.builders.len() as u64 + 1);
+                    if used > self.shared.cfg.global.memory_budget_mib {
+                        tracing::warn!(repo = self.shared.cfg.repos[repo].name, "no memory for its builder yet");
+                        continue;
+                    }
+                    let (control, receiver) = watch::channel(Control::default());
+                    let task = tokio::spawn(runner::run_builder(self.shared.clone(), repo, receiver));
+                    self.builders.insert(repo, Builder { control, task, last_needed: Instant::now() });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A VM that dies without finishing a job leaves its registration behind,
+    /// which the platform keeps listing as an offline runner.
+    async fn delete_orphans(&self, repo: usize, seen: &[Runner]) {
+        let prefix = format!("mvos-{}-", self.shared.host_id);
+        let live: Vec<&str> = self.runners.values().map(|a| a.name.as_str()).collect();
+        for r in orphans(seen, &prefix, &live) {
+            match self.shared.clients[repo].delete_runner(r.id).await {
+                Ok(()) => tracing::info!(runner = r.name, "removed its leftover registration"),
+                Err(e) => tracing::warn!(runner = r.name, "removing a leftover registration: {e:#}"),
+            }
+        }
+    }
+
+    /// Registrations left over from a previous run of this host.
+    async fn delete_stale_registrations(&self) {
+        let prefix = format!("mvos-{}-", self.shared.host_id);
+        for client in &self.shared.clients {
+            match client.runners().await {
+                Ok(list) => {
+                    for r in list.into_iter().filter(|r| r.name.starts_with(&prefix)) {
+                        if let Err(e) = client.delete_runner(r.id).await {
+                            tracing::warn!(runner = r.name, "deleting stale registration: {e:#}");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(repo = client.repo, "listing runners: {e:#}"),
+            }
+        }
+    }
+
+    async fn stop_all(&mut self) {
+        tracing::info!("shutting down {} runner(s)", self.runners.len());
+        for a in self.runners.values_mut() {
+            a.set(Phase::Stopping);
+        }
+        for b in self.builders.values() {
+            b.control.send_modify(|c| c.stop = true);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(60), async {
+            while !self.runners.is_empty() {
+                match self.updates_rx.recv().await {
+                    Some(update) => {
+                        self.apply(update);
+                    }
+                    None => break,
+                }
+            }
+            for (_, b) in self.builders.drain() {
+                let _ = b.task.await;
+            }
+        })
+        .await;
+        self.delete_stale_registrations().await;
+    }
+}
+
+/// This host's runners that the platform lists as gone and that have no VM.
+fn orphans<'a>(seen: &'a [Runner], prefix: &str, live: &[&str]) -> Vec<&'a Runner> {
+    seen.iter()
+        .filter(|r| !r.online && !r.busy && r.name.starts_with(prefix) && !live.contains(&r.name.as_str()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_hosts_dead_runners_are_orphans() {
+        let runner = |id, name: &str, online, busy| Runner { id, name: name.into(), online, busy };
+        let seen = [
+            runner(1, "mvos-aa-3-dead", false, false),
+            runner(2, "mvos-aa-4-live", false, false), // its VM is still starting
+            runner(3, "mvos-aa-5-busy", false, true),
+            runner(4, "mvos-aa-6-up", true, false),
+            runner(5, "mvos-bb-3-other-host", false, false),
+            runner(6, "someone-elses", false, false),
+        ];
+        let ids: Vec<u64> = orphans(&seen, "mvos-aa-", &["mvos-aa-4-live"]).iter().map(|r| r.id).collect();
+        assert_eq!(ids, [1]);
+    }
+}

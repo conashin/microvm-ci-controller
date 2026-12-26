@@ -1,0 +1,218 @@
+#!/bin/bash
+# Waits for the host's instructions (MMDS), then is either one CI job runner or
+# a BuildKit daemon. Progress is reported on the serial console.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+report() { printf '\n@@mvos %s\n' "$1" > /dev/console; }
+
+metadata() {
+  local token
+  token=$(curl -sf -m1 -X PUT http://169.254.169.254/latest/api/token \
+    -H 'X-metadata-token-ttl-seconds: 60') || return 1
+  curl -sf -m1 -H "X-metadata-token: $token" -H 'Accept: application/json' http://169.254.169.254/mvos
+}
+field() { jq -r "$1 // empty" <<<"$DATA"; }
+
+stamp() { echo "warm-up: $* ($(cut -d' ' -f1 /proc/uptime)s after boot)"; }
+
+warm_up() {
+  # Touch what a job will need, so the snapshot holds it in the page cache.
+  stamp "starting"
+  # As the job user: this creates _diag, which root would otherwise own for good.
+  sudo -H -u runner -- /opt/actions-runner/bin/Runner.Listener --version >/dev/null 2>&1
+  /usr/local/bin/gitea-runner --version >/dev/null 2>&1
+  git --version >/dev/null; node --version >/dev/null; python3 -c 'import json' ; jq -n . >/dev/null
+  # Started before the snapshot, so a job finds Docker already up. containerd is
+  # started here: dockerd gives one it starts itself only 15 seconds, too little on a
+  # slow host. Both waits share a time limit, so a broken daemon still gets baked
+  # and the selftest can say what is wrong with it.
+  stamp "tools loaded, starting containerd"
+  sock=/run/containerd/containerd.sock
+  end=$((SECONDS + 90))
+  up() { # description, command...
+    local what=$1; shift
+    until timeout 15 "$@" >/dev/null 2>&1; do
+      [ $SECONDS -lt $end ] || { echo "warm-up: $what is not answering"; return 1; }
+      sleep 0.2
+    done
+    stamp "$what answered"
+  }
+  containerd > /var/log/containerd.log 2>&1 &
+  up containerd ctr --address "$sock" version
+  dockerd --containerd="$sock" > /var/log/dockerd.log 2>&1 &
+  up dockerd docker info
+  stamp "ready"
+}
+# A builder runs BuildKit only, and jobs are waiting for it to boot.
+grep -qw mvos.builder /proc/cmdline || warm_up
+
+report '{"event":"ready"}'
+DATA=
+while :; do
+  DATA=$(metadata) && [ -n "$(field .name)" ] && break
+  sleep 0.05
+done
+
+# A restored VM still believes it is the moment the snapshot was taken.
+date -s "@$(field .now)" >/dev/null
+ip neigh flush all
+jq -r '.dns[]? | "nameserver \(.)"' <<<"$DATA" > /run/resolv.conf
+ln -sf /run/resolv.conf /etc/resolv.conf
+
+# Docker takes a new mirror on SIGHUP, so no snapshot depends on the setting.
+use_mirror() {
+  mkdir -p /etc/docker
+  jq -n --arg m "$1" '{"registry-mirrors": [$m]}
+    + if ($m | startswith("http://")) then {"insecure-registries": [$m | ltrimstr("http://")]} else {} end' \
+    > /etc/docker/daemon.json
+  pkill -HUP -x dockerd
+  for _ in $(seq 50); do docker info 2>/dev/null | grep -qF "$1" && return; sleep 0.1; done
+  echo "docker did not pick up the registry mirror $1"
+}
+
+builder() {
+  local dir=/run/buildkit-tls config=/run/buildkitd.toml mirror host
+  cp /etc/buildkit/buildkitd.toml "$config"
+  mirror=$(field .mirror)
+  if [ -n "$mirror" ]; then
+    host=${mirror#*://}
+    printf '\n[registry."docker.io"]\n  mirrors = ["%s"]\n' "$host" >> "$config"
+    case $mirror in http://*) printf '[registry."%s"]\n  http = true\n' "$host" >> "$config" ;; esac
+  fi
+  install -d -m 0700 "$dir"
+  field .tls.ca > "$dir/ca.pem"; field .tls.cert > "$dir/cert.pem"; field .tls.key > "$dir/key.pem"
+  mount -t ext4 -o noatime /dev/vdc /cache || { echo "cannot mount cache disk"; return 1; }
+  buildkitd --config "$config" --root /cache/buildkit \
+    --addr tcp://0.0.0.0:1234 --tlscacert "$dir/ca.pem" --tlscert "$dir/cert.pem" --tlskey "$dir/key.pem" &
+  local pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 2
+    [ "$(metadata | jq -r '.shutdown // false')" = true ] && break
+  done
+  kill "$pid" 2>/dev/null; wait "$pid"
+  sync
+  umount /cache
+}
+
+job() {
+  local name provider code=1 home=/home/runner
+  name=$(field .name); provider=$(field .provider)
+  export MVOS_ARTIFACTS_DIR=$home/artifacts
+  install -d -o runner -g runner "$MVOS_ARTIFACTS_DIR"
+
+  while IFS= read -r -d '' pair; do export "${pair?}"; done \
+    < <(jq -j '.env // {} | to_entries[] | "\(.key)=\(.value)\u0000"' <<<"$DATA")
+
+  if [ -n "$(field .builder.addr)" ]; then
+    install -d -o runner -g runner -m 0700 /run/mvos-builder
+    field .builder.ca > /run/mvos-builder/ca.pem
+    field .builder.cert > /run/mvos-builder/cert.pem
+    field .builder.key > /run/mvos-builder/key.pem
+    chown runner:runner /run/mvos-builder/*
+    export BUILDKIT_HOST; BUILDKIT_HOST=$(field .builder.addr)
+  fi
+
+  [ -z "$(field .mirror)" ] || use_mirror "$(field .mirror)"
+  # Where the setup-* actions install their toolchains.
+  export AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
+  local run=(sudo -E -H -u runner --)
+  case $provider in
+    github)
+      export ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/mvos/job-started.sh
+      cd /opt/actions-runner || return
+      "${run[@]}" ./run.sh --jitconfig "$(field .jit)"
+      code=$?
+      ;;
+    gitea)
+      cd "$home" || return
+      field .gitea.runner_file > .runner
+      {
+        printf 'runner:\n  file: .runner\n  capacity: 1\n  envs: '
+        jq -c --arg a "$MVOS_ARTIFACTS_DIR" --arg b "${BUILDKIT_HOST:-}" \
+          '(.env // {}) + {MVOS_ARTIFACTS_DIR: $a, BUILDKIT_HOST: $b}' <<<"$DATA"
+        printf 'host:\n  workdir_parent: %s/_work\n' "$home"
+      } > config.yaml
+      chown runner:runner .runner config.yaml
+      "${run[@]}" gitea-runner --config config.yaml daemon
+      code=$?
+      ;;
+    *) echo "unknown provider $provider" ;;
+  esac
+
+  # Staged only: the host promotes them if the platform says the job passed.
+  if [ -n "$(ls -A "$MVOS_ARTIFACTS_DIR")" ]; then
+    mvos-s3 object copy --recursive "$MVOS_ARTIFACTS_DIR/" "cache/{bucket}/staging/$name/" \
+      || { echo "artifact upload failed"; code=1; }
+  fi
+  report "{\"event\":\"exit\",\"code\":$code}"
+}
+
+# Used on a new host to prove restore works: clean disk, sane clock, a network.
+selftest() {
+  local code=0 t0
+  t0=$(cut -d' ' -f1 /proc/uptime)
+  since() { awk -v a="$t0" -v b="$(cut -d' ' -f1 /proc/uptime)" 'BEGIN { printf "%.1f", b - a }'; }
+  [ -e /var/tmp/selftest ] && { echo "writable layer survived a restore"; code=11; }
+  touch /var/tmp/selftest; sync
+  [ $(( $(date +%s) - $(field .now) )) -lt 30 ] || { echo "clock not corrected"; code=12; }
+  # What a GitHub job depends on: variables survive the switch to the job user,
+  # and the job-started hook can reach the host from that user.
+  MVOS_PROBE=passed GITHUB_RUN_ID=4242 sudo -E -H -u runner -- bash --noprofile --norc -e -o pipefail -c \
+    '[ "$MVOS_PROBE" = passed ] && exec bash /usr/local/lib/mvos/job-started.sh' \
+    || { echo "job user environment or hook failed"; code=13; }
+  # The GitHub runner writes its log before anything else. Whatever ran before
+  # the snapshot must not have left it a directory it cannot write.
+  sudo -H -u runner -- /opt/actions-runner/bin/Runner.Listener --version >/dev/null 2>&1 \
+    || { echo "the job user cannot start the GitHub runner"; code=14; }
+  echo "note: job user and hook ok after $(since)s"
+  # Docker as the job user: image storage, a bridge network and NAT rules.
+  local out
+  if [ "$(field .docker)" = true ]; then
+    if out=$(sudo -H -u runner -- sh -ec 'tar -C /usr/bin -c busybox | docker import - mvos-selftest >/dev/null
+        docker run --rm -p 8080:80 mvos-selftest /busybox true' 2>&1); then
+      echo "note: docker ok after $(since)s"
+    else
+      echo "docker does not work: $out"
+      tail -n 20 /var/log/dockerd.log /var/log/containerd.log
+      code=15
+    fi
+  fi
+  # Without this, VMs restored from one snapshot would share random numbers.
+  compgen -G '/sys/bus/*/drivers/vmgenid/*:*' >/dev/null \
+    || { echo "the vmgenid driver has no device"; code=16; }
+  # Firewall features jobs expect from a distribution kernel. They load as
+  # modules on demand, which also proves the modules match the kernel.
+  if [ "$(field .docker)" = true ] && [ ! -d "/lib/modules/$(uname -r)" ]; then
+    echo "note: firewall features not checked: this kernel is not the image's own"
+  elif [ "$(field .docker)" = true ]; then
+    out=$(sudo -H -u runner -- sudo -n sh -ec 'nft -f - <<NFT
+table inet mvos_selftest {
+  chain in { type filter hook input priority 0; tcp dport 9 log limit rate 1/second reject; }
+  chain out { type nat hook postrouting priority 100; oifname "none0" masquerade; }
+}
+NFT
+nft delete table inet mvos_selftest
+ip6tables -A INPUT -p tcp --dport 9 -m limit --limit 1/s -j LOG
+ip6tables -F INPUT
+modprobe ip_set' 2>&1) || { echo "firewall features are missing: $out"; code=17; }
+    echo "note: firewall features ok after $(since)s"
+  fi
+  # Network problems are reported but do not fail the snapshot test.
+  timeout 3 bash -c 'exec 3<>/dev/tcp/10.255.0.1/9000' 2>/dev/null || echo "note: object storage is not listening"
+  timeout 3 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null || echo "note: no TCP route to the internet"
+  # A real TLS exchange: catches MTU problems that a bare connect does not. The
+  # phase times show where a slow or failing path gets stuck (0 = never reached).
+  local https
+  https=$(curl -s -m10 -o /dev/null https://api.github.com \
+    -w 'HTTP %{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} total=%{time_total}') \
+    || https="failed: $https"
+  echo "note: api.github.com $https (done after $(since)s)"
+  report "{\"event\":\"exit\",\"code\":$code}"
+}
+
+case $(field .role) in
+  builder) builder ;;
+  selftest) selftest ;;
+  job) job ;;
+  *) echo "unknown role" ;;
+esac

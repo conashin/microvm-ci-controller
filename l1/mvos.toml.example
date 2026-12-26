@@ -1,0 +1,74 @@
+# /etc/mvos/mvos.toml
+
+[global]
+max_runners = 8                 # across all repositories
+memory_budget_mib = 32768       # guest RAM the controller may hand out
+# restore = "cold"              # boot each runner instead of restoring a snapshot
+# poll_seconds = 10
+# scale_down_delay_seconds = 120
+# idle_max_age_minutes = 360
+# dns = ["1.1.1.1", "8.8.8.8"]
+# Where jobs and builders pull Docker Hub images from first:
+#   "off"    straight from Docker Hub (default)
+#   "local"  this host's pull-through cache
+#   "http://192.168.1.9:5000" or "https://mirror.example.com"   your own mirror
+registry_mirror = "local"
+
+[storage]
+endpoint = "http://10.255.0.1:9000"
+sts_access_key_file = "/etc/mvos/sts-access-key"
+sts_secret_key_file = "/etc/mvos/sts-secret-key"
+
+# One BuildKit microVM per repository, started when it has work.
+[builder]
+vcpus = 8
+memory_mib = 8192
+cache_disk_gib = 60
+idle_timeout_minutes = 30
+# Memory the builder has freed goes back to the host (page cache stays). Default true.
+# free_page_reporting = false
+
+# Optional: react to webhooks at once instead of waiting for the next poll.
+# Needs a tunnel for github.com, and `add element inet mvos wan_tcp { 8080 }`.
+# [webhook]
+# listen = "0.0.0.0:8080"
+# secret_file = "/etc/mvos/webhook-secret"
+
+[[repo]]
+name = "your-name/your-repo"
+provider = "github"
+# Fine-grained token for this repository with "Administration: read and write"
+# and "Actions: read". File mode 0600.
+token_file = "/etc/mvos/github-token"
+env = { DEPLOY_ENV = "ci" }
+
+  # workflows select a pool with `runs-on: mvos`
+  [[repo.pool]]
+  label = "mvos"
+  vcpus = 4
+  memory_mib = 8192
+  disk_gib = 30
+  min_idle = 1                  # always keep this many waiting
+  max = 4                       # never more than this at once
+  job_timeout_minutes = 60
+
+  [[repo.pool]]
+  label = "mvos-small"
+  vcpus = 2
+  memory_mib = 2048
+  disk_gib = 10
+  min_idle = 0                  # start only when a job is queued
+  max = 2
+
+# [[repo]]
+# name = "team/project"
+# provider = "gitea"
+# api_url = "http://192.168.1.20:3000"   # also allow it: see nft.d/README
+# token_file = "/etc/mvos/gitea-token"
+#   [[repo.pool]]
+#   label = "mvos"
+#   vcpus = 4
+#   memory_mib = 4096
+#   disk_gib = 20
+#   min_idle = 1
+#   max = 2

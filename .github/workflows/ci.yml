@@ -1,0 +1,78 @@
+name: CI-Gate
+
+# Every push and pull request: the checks that need no KVM.
+# A v* tag, or a manual run: the whole gate, which is the only way to get a
+# deploy bundle. A tag also publishes it as a release.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label for the full gate (needs /dev/kvm, nested KVM, 16 GB of RAM)
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./ci-gate/gate.sh tier1
+
+  bundle:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: check
+    # Not one of the runners this project provides: their guests have no KVM.
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag matches the version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' controller/Cargo.toml | head -1)"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h .
+      - name: CI-Gate, all tiers
+        run: ./ci-gate/gate.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mvos-bundle
+          path: dist/mvos-*.tar.gz*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  # Separate, so nothing the build downloads ever runs next to a write token.
+  release:
+    if: github.ref_type == 'tag'
+    needs: bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name mvos-bundle
+          gh release create "$GITHUB_REF_NAME" mvos-*.tar.gz* --verify-tag --generate-notes
