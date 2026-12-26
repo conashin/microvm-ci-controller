@@ -9,7 +9,11 @@ if [ "${1:-}" = --bin-only ]; then bin_only=1; shift; fi
 out=${1:?usage: deploy/stage.sh [--bin-only] DIR}
 release=.cache/target/x86_64-unknown-linux-musl/release/mvos-controller
 [ -x "$release" ] || { echo "build first: deploy/cargo.sh build --release --target x86_64-unknown-linux-musl" >&2; exit 1; }
-./deploy/fetch.sh
+if [ -n "$bin_only" ]; then
+  ./deploy/fetch.sh firecracker rustfs rc registry gitea-runner
+else
+  ./deploy/fetch.sh
+fi
 rm -rf "$out"
 mkdir -p "$out/bin" "$out/images" "$out/l1"
 
