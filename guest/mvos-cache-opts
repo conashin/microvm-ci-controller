@@ -1,0 +1,12 @@
+#!/bin/bash
+# Prints buildctl arguments for this repository's S3 layer cache.
+#   buildctl build ... $(mvos-cache-opts myimage)
+set -euo pipefail
+name=${1:-default}
+[[ $name =~ ^[A-Za-z0-9._-]+$ ]] || { echo "mvos-cache-opts: bad cache name" >&2; exit 2; }
+token=$(curl -sf -m2 -X PUT http://169.254.169.254/latest/api/token -H 'X-metadata-token-ttl-seconds: 60')
+s3=$(curl -sf -m2 -H "X-metadata-token: $token" -H 'Accept: application/json' http://169.254.169.254/mvos/s3) || exit 0
+get() { jq -r ".$1" <<<"$s3"; }
+o="type=s3,endpoint_url=$(get endpoint),use_path_style=true,region=$(get region),bucket=$(get bucket)"
+o+=",prefix=buildkit/,name=$name,access_key_id=$(get access_key),secret_access_key=$(get secret_key),session_token=$(get session_token)"
+printf -- '--import-cache %s --export-cache %s,mode=max\n' "$o" "$o"

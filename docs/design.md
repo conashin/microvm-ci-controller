@@ -1,0 +1,117 @@
+# 設計：Runner 池、快照回收、GitHub / Gitea
+
+接續 [feasibility-report.md](feasibility-report.md)。本文件是實作依據。
+
+## 決定
+
+- 平台：GitHub Actions 為主，同一套控制器支援 Gitea Actions。
+- 依可行性報告的預設值進行：每 Repo 一台 Builder MicroVM、每 Repo 一個 S3 bucket。
+- 排隊以平台本身的 job 佇列為準，控制器只做「期望狀態 vs 實際狀態」調和，**不另存 SQLite 佇列**。重啟時清掉孤兒資源後重建池子。
+
+## Runner 池
+
+每個 Repo 可有多個 pool（不同規格用不同 label），workflow 以 `runs-on: <label>` 指定。
+
+| 設定 | 意義 |
+|---|---|
+| `min_idle` | 平常保留、已向平台註冊、等工作的 runner 數 |
+| `max` | 此 pool 最多同時存在的 runner 數（含忙碌中） |
+| `vcpus` / `memory_mib` / `disk_gib` | 每台 MicroVM 規格 |
+| `job_timeout_minutes` | 超過就強制銷毀 |
+
+全域另有 `max_runners` 與 `memory_budget_mib`。資源不足時，**排隊中的 job 優先於暖機保留量**：其他 pool 的閒置 runner 會被回收讓位。
+
+## 快照與回收
+
+```
+bake（每種規格一次，在目標機上執行）
+  冷開機 → agent 就緒、尚無任何憑證 → Pause → 完整快照 (mem + vmstate + scratch 碟)
+
+每一輪
+  複製快照當下的 scratch 碟 → 載入快照 (mem 以 MAP_PRIVATE 共享)
+  → 寫入 MMDS（時間、單次憑證、S3、環境變數）→ runner 註冊並等待
+  → 執行一個 job → VM 結束 → 丟棄 scratch 碟與記憶體變更 → 回到第一步
+```
+
+唯讀層 `rootfs.ext4` 與快照檔永不被 guest 修改；每一輪的所有寫入都被丟棄。
+
+限制：
+
+- 快照必須在**產生它的同一台機器、同一組軟體**上載入，所以不放進部署包，安裝時在 L1 上 bake。
+- kernel、rootfs、Firecracker 版本、規格、boot args、L1 kernel 版本、CPU（型號、flags、microcode）任一改變就重新 bake（以雜湊判斷）。
+- 快照功能官方只支援測試清單內的 CPU，Ivy Bridge 嵌套下未驗證。`restore = "cold"` 可改為每輪冷開機，行為相同、只是慢約 1 秒。
+- 快照版 VM 不能用 2M hugepages。
+- 實測（AMD 開發機上的 `selftest`）：兩層虛擬化時，還原約 0.1–0.2 秒，加上 guest 端檢查約 0.6–0.9 秒。在三層巢狀的安裝測試 VM 裡，還原約 0.08 秒，但 guest 端檢查要 8–10 秒（其中切換使用者約 2 秒、HTTPS 約 1.5 秒），推測是巢狀加深後的缺頁成本。目標機的數字需在目標機量。
+
+## Builder 記憶體
+
+Builder 冷開機時掛一個 `amount_mib = 0` 的 virtio-balloon 並開啟 free page reporting（`[builder] free_page_reporting`，預設開）：
+guest 回報閒置頁面，Firecracker 把它們從自身 RSS 丟掉。只歸還閒置頁面，guest 的 page cache 仍佔用；要全部釋放仍靠閒置關機。
+Runner 不掛（快照裝置狀態不變，且用完即丟）。
+
+## Guest 映像檔
+
+Ubuntu 24.04，工具清單在 `guest/Dockerfile`。`dockerd` 在快照前就啟動，還原後立即可用；
+`/var/lib/docker` 與 `/var/lib/containerd` bind mount 到 scratch 碟（overlay 不能疊在 overlay 上），所以隨 VM 丟棄。
+Builder 以核心參數 `mvos.builder` 開機，跳過這整段暖機。
+
+### Guest kernel
+
+Ubuntu 24.04 的 generic kernel（6.8），連同 `linux-modules` 與 `linux-modules-extra`，以確切版本鎖在 `versions.lock`。
+`vmlinux` 由 `guest/build-rootfs.sh` 從同一批套件解出，所以一定跟映像檔裡的模組相符。
+原先用的 Firecracker CI kernel 沒有可載入模組，也缺 `table inet`、masquerade、reject、log 等 netfilter 功能。
+
+- 沒有 udev：`vmgenid`、`virtio_rng`、`overlay` 由 `mvos-init` 指名載入；其他模組由 kernel 或工具按需載入。
+- `apparmor=0`：啟用的話映像檔要另外帶 profile，Docker 與非特權 namespace 才能用。
+- 6.8 不在 Firecracker 官方測試的 guest 版本清單內，以 `selftest`（含快照還原、vmgenid、防火牆功能）驗證。
+- **中斷成本**：這顆 kernel 是 1000 Hz（原本的是 250 Hz）。兩層虛擬化下實測可用（Ivy Bridge L1 上運算慢約 5%）；
+  三層下 guest CPU 幾乎全耗在中斷上，無法使用。`deploy/guest-bench.sh` 可在主機上量測。
+- 因此 CI-Gate 的 VM 安裝測試（三層）改用 `versions.lock` 的 `vmlinux-test`（6.18）開 guest，只驗證安裝、重開機與升級；
+  出貨的 kernel 由兩層的 selftest 與端對端測試驗證。「出貨 kernel + Alpine 宿主 VM」由安裝後的 `selftest` 確認。
+
+## 映像快取
+
+`registry_mirror` = off / local / URL。local 是 L1 上的 CNCF distribution（proxy 模式，唯讀、只收公開映像），只開在服務位址 `10.255.0.1:5000`。
+位址經 MMDS 在還原後傳入：job VM 寫 `daemon.json` 後對 dockerd 送 SIGHUP（不必重做快照），Builder 寫進 `buildkitd.toml`。
+
+## 網路
+
+每個 slot 一個 netns。所有複製機內部完全相同（`tap0`、`172.16.0.2`），在 netns 內 SNAT 成該 slot 的唯一位址：
+
+```
+guest 172.16.0.2 ── tap0 172.16.0.1 [netns mvN] up0 10.200.x.2 ── veth fcN 10.200.x.1 [root]
+```
+
+主機防火牆對轉送的 TCP SYN 做 MSS clamp（`rt mtu`）。Guest 的 MTU 是 1500；上行鏈路較小時（PPPoE、VPN、隧道），不 clamp 會讓大封包無聲遺失（開發機上 guest 連 GitHub 的 TLS 握手因此逾時）。
+
+## 主機與 Guest 的通訊
+
+不開任何監聽埠。
+
+- **主機 → guest：MMDS v2**，key 為 `mvos`。快照內不含 MMDS 資料。
+
+```json
+{"mvos":{"v":1,"now":1798187000,"role":"job","name":"mvos-3-1a2b3c","provider":"github",
+  "jit":"<base64>", "gitea":{"runner_file":"…"},
+  "s3":{"endpoint":"…","region":"…","bucket":"…","access_key":"…","secret_key":"…","session_token":"…"},
+  "builder":{"addr":"tcp://…:1234","ca":"…","cert":"…","key":"…"},
+  "env":{"KEY":"VALUE"}}}
+```
+
+- **Guest → 主機：序列埠**，行首 `@@mvos ` 後接 JSON。事件：`ready`、`job-started`（含 `run_id`）、`exit`（含 `code`）。
+  序列埠內容來自不可信的工作，只當提示；job 成敗一律向平台 API 查證。
+
+## 查證 job 結果
+
+| 平台 | 比對方式 |
+|---|---|
+| GitHub | hook 回報 `run_id`，查該 run 的 jobs，且 `runner_name` 必須是本 runner。hook 檔名必須以 `.sh` 結尾，否則 runner 拒絕執行、job 直接失敗 |
+| Gitea | 以 `runner_id` 比對。Gitea 在 ephemeral runner 跑完後就刪除它，job 的 `runner_name` 變成 null |
+
+查不到明確的 `success` 一律視為未通過。
+
+## 產物閘門
+
+job 內寫到 `$MVOS_ARTIFACTS_DIR` 的檔案，在 runner 結束時上傳到該 Repo bucket 的 `staging/<runner 名稱>/`。控制器查到該 runner 的 job `conclusion == success` 才搬到 `artifacts/<runner 名稱>/`。
+
+Guest 內的 `rc` 只能透過 `RC_HOST_<alias>` 環境變數帶 STS session token（`rc alias set` 不收 query 參數），`mvos-s3` 已處理。

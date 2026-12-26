@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+description="RustFS object storage (internal only)"
+supervisor=supervise-daemon
+command=/usr/local/bin/rustfs
+command_args="/var/lib/rustfs"
+command_user="rustfs:rustfs"
+output_log=/var/log/mvos/rustfs.log
+error_log=/var/log/mvos/rustfs.log
+respawn_delay=5
+
+depend() {
+	need net
+	after nftables
+}
+
+start_pre() {
+	set -a
+	. /etc/mvos/rustfs.env
+	set +a
+	checkpath -f -o rustfs:rustfs /var/log/mvos/rustfs.log
+}

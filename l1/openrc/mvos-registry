@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+description="Docker Hub pull-through cache for CI guests (internal only)"
+supervisor=supervise-daemon
+command=/usr/local/bin/registry
+command_args="serve /etc/mvos-registry/config.yml"
+command_user="mvos-registry:mvos-registry"
+supervise_daemon_args="--env OTEL_TRACES_EXPORTER=none"
+output_log=/var/log/mvos/registry.log
+error_log=/var/log/mvos/registry.log
+respawn_delay=10
+respawn_max=0
+
+depend() {
+	need net
+	after nftables
+}
+
+start_pre() {
+	checkpath -f -o mvos-registry:mvos-registry /var/log/mvos/registry.log
+}

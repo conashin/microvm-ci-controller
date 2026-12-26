@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+description="Ephemeral microVM CI runner controller"
+supervisor=supervise-daemon
+command=/usr/local/bin/mvos-controller
+command_args="--config /etc/mvos/mvos.toml run"
+output_log=/var/log/mvos/controller.log
+error_log=/var/log/mvos/controller.log
+respawn_delay=10
+# Give running VMs time to be torn down.
+retry="TERM/90/KILL/5"
+
+depend() {
+	need net nftables cgroups rustfs
+}
+
+start_pre() {
+	/usr/local/bin/mvos-controller --config /etc/mvos/mvos.toml check-config
+}

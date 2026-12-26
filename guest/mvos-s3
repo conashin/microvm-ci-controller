@@ -1,0 +1,21 @@
+#!/bin/bash
+# `rc` against this repository's bucket with fresh temporary credentials.
+# Use `cache/{bucket}/...` as the remote path, e.g.
+#   mvos-s3 object copy ./deps.tar "cache/{bucket}/deps/deps.tar"
+set -euo pipefail
+token=$(curl -sf -m2 -X PUT http://169.254.169.254/latest/api/token -H 'X-metadata-token-ttl-seconds: 60')
+s3=$(curl -sf -m2 -H "X-metadata-token: $token" -H 'Accept: application/json' http://169.254.169.254/mvos/s3) \
+  || { echo "mvos-s3: no object storage configured" >&2; exit 2; }
+get() { jq -r ".$1" <<<"$s3"; }
+
+RC_CONFIG_DIR=$(mktemp -d)
+export RC_CONFIG_DIR
+trap 'rm -rf "$RC_CONFIG_DIR"' EXIT
+# rc accepts a session token only through an RC_HOST_<alias> variable.
+enc() { jq -r ".$1|@uri" <<<"$s3"; }
+endpoint=$(get endpoint)
+RC_HOST_cache="${endpoint%%://*}://$(enc access_key):$(enc secret_key)@${endpoint#*://}?session_token=$(enc session_token)"
+export RC_HOST_cache
+args=()
+for a in "$@"; do args+=("${a//\{bucket\}/$(get bucket)}"); done
+rc "${args[@]}"

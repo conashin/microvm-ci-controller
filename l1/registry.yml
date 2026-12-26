@@ -1,0 +1,16 @@
+# Pull-through cache of Docker Hub for CI guests (registry_mirror = "local").
+# Public images only: adding upstream credentials would expose that account's
+# private images to every job.
+version: 0.1
+log:
+  level: info
+storage:
+  filesystem:
+    rootdirectory: /var/lib/mvos-registry
+  delete:
+    enabled: true
+http:
+  addr: 10.255.0.1:5000
+proxy:
+  remoteurl: https://registry-1.docker.io
+  ttl: 168h

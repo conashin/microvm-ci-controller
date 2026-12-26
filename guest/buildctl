@@ -1,0 +1,7 @@
+#!/bin/sh
+# buildctl pointed at this repository's builder VM, which may still be booting.
+dir=/run/mvos-builder
+if [ -r "$dir/key.pem" ]; then
+  exec /usr/local/libexec/buildctl --wait --timeout 180 --tlsdir "$dir" "$@"
+fi
+exec /usr/local/libexec/buildctl "$@"

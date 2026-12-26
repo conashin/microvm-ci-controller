@@ -1,0 +1,16 @@
+# Runs inside a builder microVM that serves exactly one repository.
+[worker.oci]
+  binary = "buildkit-runc"
+  # RUN steps share the builder VM's network, which the host firewall confines.
+  # The API needs a client certificate that build containers never see.
+  networkMode = "host"
+  gc = true
+  maxUsedSpace = "80%"
+  minFreeSpace = "10%"
+
+# Build history would retain the S3 credentials passed by clients.
+[history]
+  maxEntries = 0
+
+[worker.containerd]
+  enabled = false
