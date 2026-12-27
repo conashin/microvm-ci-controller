@@ -1,5 +1,7 @@
 #!/bin/bash
-# Boots the Alpine VM and drives it over SSH like an operator would.
+# Boots the Alpine VM and drives it over SSH like an operator would. With a
+# container template, the VM is a stand-in for Proxmox VE and `vm` runs commands
+# in an Alpine container on it.
 set -euo pipefail
 FAILED=0
 pass() { echo "  PASS  $*"; }
@@ -27,14 +29,25 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 8 -m 7168 -display none -serial fi
 QEMU=$!
 
 opts=(-i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
-vm() { ssh "${opts[@]}" -p 2222 root@127.0.0.1 "$@"; }
-wait_ssh() {
+host() { ssh "${opts[@]}" -p 2222 root@127.0.0.1 "$@"; }
+if [ -f /template.tar.xz ]; then
+  lxc=1
+  name=container
+  admin=10.0.3.0/24
+  vm() { host "lxc-attach -n mvos --clear-env -- /bin/sh -lc $(printf %q "$1")"; }
+else
+  lxc=
+  name=VM
+  admin=10.0.2.0/24
+  vm() { host "$1"; }
+fi
+wait_up() { # host or vm
   for _ in $(seq 120); do
     kill -0 $QEMU 2>/dev/null || break
-    vm true 2>/dev/null && return 0
+    "$1" true 2>/dev/null && return 0
     sleep 2
   done
-  echo "VM did not answer on SSH"; tail -30 serial.log; exit 1
+  echo "the $name did not come up"; tail -30 serial.log; exit 1
 }
 wait_for() { # seconds, description, command...
   local limit=$1 what=$2; shift 2
@@ -48,23 +61,33 @@ diag() {
   echo "---- controller log"; vm 'tail -40 /var/log/mvos/controller.log; rc-status -a; ls /var/lib/mvos/logs; for f in /var/lib/mvos/logs/*; do echo "-- $f"; tail -8 $f; done' || tail -30 serial.log
 }
 
-echo "== fresh Alpine VM"
-wait_ssh
-vm 'cloud-init status --wait >/dev/null 2>&1 || true; cat /etc/alpine-release; uname -r'
-scp "${opts[@]}" -P 2222 -q /bundle.tar.gz root@127.0.0.1:/root/bundle.tar.gz
+echo "== fresh Alpine $name"
+wait_up host
+host 'cloud-init status --wait >/dev/null 2>&1 || true'
+if [ -n "$lxc" ]; then
+  host 'cat > /root/template.tar.xz' < /template.tar.xz
+  host 'cat > /root/lxc-host.sh' < /gate/lxc-host.sh
+  # The settings come from the instructions, so those are tested too.
+  grep '^lxc\.' /operations.md | host 'bash /root/lxc-host.sh /root/template.tar.xz 6656'
+  wait_up vm
+  wait_for 60 "the container's network" vm 'ip route | grep -q ^default'
+  check "AppArmor confines the container" host 'grep -q enforce /proc/$(lxc-info -n mvos -pH)/attr/current'
+fi
+vm 'cat /etc/alpine-release; uname -r'
+vm 'cat > /root/bundle.tar.gz' < /bundle.tar.gz
 
 echo "== install, following docs/operations.md"
 vm 'cd /root && tar -xzf bundle.tar.gz'
 # Three levels of virtualisation here, two on a real host: guests boot the test
 # kernel instead of the shipped one. Verify the bundle as shipped, then swap.
-scp "${opts[@]}" -P 2222 -q /test-vmlinux root@127.0.0.1:/root/test-vmlinux
+vm 'cat > /root/test-vmlinux' < /test-vmlinux
 vm 'cd /root/mvos-*/ && sha256sum -c -s SHA256SUMS && test -s images/vmlinux &&
   cp /root/test-vmlinux images/vmlinux && grep -v "images/vmlinux$" SHA256SUMS > sums &&
   sha256sum ./images/vmlinux >> sums && mv sums SHA256SUMS'
 echo "  note  guests boot the 6.18 test kernel, not the shipped Ubuntu kernel"
 check "preflight passes" vm 'cd /root/mvos-* && ./preflight-l1.sh'
 vm 'cd /root/mvos-* && ./preflight-l1.sh' || true
-if vm 'cd /root/mvos-* && ADMIN_CIDR=10.0.2.0/24 ./l1/install.sh'; then pass "install.sh"; else fail "install.sh"; exit 1; fi
+if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "install.sh"; else fail "install.sh"; exit 1; fi
 if vm 'mvos-controller selftest'; then
   pass "selftest with the installed example config"
 else
@@ -129,6 +152,8 @@ wait_for 300 "the first job to pass the gate" passed_jobs 1
 pass "job built an image, passed the gate, artifact promoted"
 vm 'ls /sys/fs/cgroup/mvos/ | grep -c "^s[0-9]"; cat /sys/fs/cgroup/mvos/s*/memory.max | head -2'
 check "VMs are confined by cgroups" vm 'grep -qv max /sys/fs/cgroup/mvos/s*/memory.max'
+check "status shows the controller and the job" vm 'mvos-controller status | grep -q "ci/app mvos  passed"'
+vm 'mvos-controller status' || true
 check "the image cache service is running" vm 'rc-service mvos-registry status'
 check "the build pulled through the image cache" vm 'curl -sf http://10.255.0.1:5000/v2/_catalog | grep -q library/alpine'
 
@@ -137,7 +162,7 @@ baked() { vm 'grep -c "baking snapshot" /var/log/mvos/controller.log'; }
 before=$(baked)
 vm reboot || true
 sleep 10
-wait_ssh
+wait_up vm
 wait_for 90 "services after reboot" vm 'rc-service rustfs status && rc-service mvos-controller status'
 pass "services came back on boot"
 check "firewall and service address came back" vm 'nft list set inet mvos allow4 | grep -q 3000 && ip addr show mvos0 | grep -q 10.255.0.1'
@@ -149,7 +174,7 @@ pass "job passes after a reboot"
 check "snapshots were reused after the reboot" test "$(baked)" = "$before"
 
 echo "== upgrade: run the installer again over the running system"
-if vm 'cd /root/mvos-* && ADMIN_CIDR=10.0.2.0/24 ./l1/install.sh'; then pass "install.sh again"; else fail "install.sh again"; fi
+if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "install.sh again"; else fail "install.sh again"; fi
 check "the controller is running again" vm 'rc-service mvos-controller status'
 check "the configuration was kept" vm 'grep -q ci/app /etc/mvos/mvos.toml'
 check "the image cache is running after the upgrade" vm 'rc-service mvos-registry status'

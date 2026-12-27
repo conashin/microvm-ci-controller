@@ -1,5 +1,6 @@
 #!/bin/sh
-# Install onto a fresh Alpine 3.24 or 3.25 VM from an unpacked deploy bundle.
+# Install onto a fresh Alpine 3.24 or 3.25 VM, or a privileged Alpine LXC
+# container, from an unpacked deploy bundle.
 #   ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 # ADMIN_CIDR is who may still reach SSH once the firewall is on.
 set -eu
@@ -11,19 +12,24 @@ WAN=${WAN:-$(ip -4 route show default | awk '{print $5; exit}')}
 [ -n "$WAN" ] || { echo "no default route; set WAN=<interface>" >&2; exit 1; }
 (cd "$bundle" && sha256sum -c SHA256SUMS >/dev/null) || { echo "bundle is damaged" >&2; exit 1; }
 
-# Guests run without nested virtualisation of their own.
-kvm=kvm_intel
-grep -qw svm /proc/cpuinfo && kvm=kvm_amd
-printf 'options %s nested=0\n' "$kvm" > /etc/modprobe.d/mvos.conf
-for m in "$kvm" tun dummy; do
-  grep -qx "$m" /etc/modules || echo "$m" >> /etc/modules
-  modprobe "$m" || echo "warning: cannot load $m" >&2
-done
+if tr '\0' '\n' < /proc/1/environ | grep -q '^container=lxc'; then
+  # The kernel, its modules and most of what can be wrong belong to the host.
+  "$bundle"/preflight-l1.sh || exit 1
+else
+  # Guests run without nested virtualisation of their own.
+  kvm=kvm_intel
+  grep -qw svm /proc/cpuinfo && kvm=kvm_amd
+  printf 'options %s nested=0\n' "$kvm" > /etc/modprobe.d/mvos.conf
+  for m in "$kvm" tun dummy; do
+    grep -qx "$m" /etc/modules || echo "$m" >> /etc/modules
+    modprobe "$m" || echo "warning: cannot load $m" >&2
+  done
 
-# Stop before changing anything else if the VM cannot run microVMs.
-for d in /dev/kvm /dev/net/tun; do
-  [ -c "$d" ] || { echo "$d is missing: run ./preflight-l1.sh to see why" >&2; exit 1; }
-done
+  # Stop before changing anything else if the VM cannot run microVMs.
+  for d in /dev/kvm /dev/net/tun; do
+    [ -c "$d" ] || { echo "$d is missing: run ./preflight-l1.sh to see why" >&2; exit 1; }
+  done
+fi
 
 apk add -q nftables iproute2 e2fsprogs coreutils conntrack-tools util-linux curl jq openssl
 
@@ -91,11 +97,14 @@ install -d /etc/mvos-registry
 [ -f /etc/mvos-registry/config.yml ] || install -m 0640 -g mvos-registry "$bundle"/l1/registry.yml /etc/mvos-registry/config.yml
 
 install -m 0755 "$bundle"/l1/openrc/rustfs "$bundle"/l1/openrc/mvos-controller "$bundle"/l1/openrc/mvos-registry /etc/init.d/
+rc-update -q add sysctl boot       # container templates leave it out
 rc-update -q add cgroups boot
 rc-update -q add nftables boot
 rc-update -q add rustfs default
 rc-update -q add mvos-registry default
-rc-service -q cgroups start
+# In a container OpenRC cannot hand out controllers and says so once for each;
+# mvos-controller sees to that itself.
+rc-service -q cgroups start 2>&1 | grep -v 'Resource busy' || true
 rc-service -q nftables restart
 rc-service -q rustfs restart
 rc-service -q mvos-registry restart
@@ -115,5 +124,5 @@ Installed. Next:
   1. Edit /etc/mvos/mvos.toml and put each token in its token_file (chmod 600).
   2. mvos-controller selftest        # proves snapshot restore works on this CPU
   3. rc-update add mvos-controller default && rc-service mvos-controller start
-  4. tail -f /var/log/mvos/controller.log
+  4. mvos-controller status          # details: /var/log/mvos/controller.log
 EOF

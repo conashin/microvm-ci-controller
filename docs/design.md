@@ -5,7 +5,9 @@
 ## 決定
 
 - 平台：GitHub Actions 為主，同一套控制器支援 Gitea Actions。
-- 依可行性報告的預設值進行：每 Repo 一台 Builder MicroVM、每 Repo 一個 S3 bucket。
+- 每 Repo 一台 Builder MicroVM、每 Repo 一個 S3 bucket（已確認）。
+- 範例設定的 4（pool 的 `max`）與 8（全域 `max_runners`）是上限，不是常駐數量；常駐數量由 `min_idle` 決定（已確認）。
+- L1 宿主以 VM 為主，也支援特權 Alpine LXC（見下）。
 - 排隊以平台本身的 job 佇列為準，控制器只做「期望狀態 vs 實際狀態」調和，**不另存 SQLite 佇列**。重啟時清掉孤兒資源後重建池子。
 
 ## Runner 池
@@ -83,6 +85,20 @@ guest 172.16.0.2 ── tap0 172.16.0.1 [netns mvN] up0 10.200.x.2 ── veth f
 ```
 
 主機防火牆對轉送的 TCP SYN 做 MSS clamp（`rt mtu`）。Guest 的 MTU 是 1500；上行鏈路較小時（PPPoE、VPN、隧道），不 clamp 會讓大封包無聲遺失（開發機上 guest 連 GitHub 的 TLS 握手因此逾時）。
+
+## L1 在特權 LXC 裡
+
+同一個部署包與 `install.sh`，差別只有：
+
+- **kernel 模組歸 PVE 管**：安裝腳本偵測到 `container=lxc` 就不碰模組，改以 `preflight-l1.sh` 實際試做 jailer 需要的事（建裝置節點、`pivot_root`、掛載）。
+- **cgroup**：容器看到的 cgroup 根其實是一般 cgroup，有行程在內就不能把 cpu、memory 控制器交給子層，VM 上限會設不起來。
+  控制器啟動時先把根裡的行程移到 `init` 子層再開啟（`controller/src/cgroup.rs`）。真正的根沒有 `cgroup.type` 檔，所以 VM 上不做任何事。
+- **權限**：PVE 對 Alpine 容器預設收走 `mknod`，要在設定檔放行；AppArmor 維持 PVE 產生的設定檔加 `nesting=1`。
+- **測試**：CI-Gate 用 Ubuntu VM 加 LXC 模擬 PVE（PVE 的 kernel 與 AppArmor 來自 Ubuntu），容器範本是 Proxmox 官方的，設定值照 PVE 的產生規則寫。沒有在真正的 PVE 上測過。
+
+## 狀態查詢
+
+控制器每輪把狀態寫進 `status.json`（先寫暫存檔再改名），`mvos-controller status` 只讀檔：不開監聽埠，也不碰控制器的鎖。
 
 ## 主機與 Guest 的通訊
 

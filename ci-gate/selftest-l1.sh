@@ -10,9 +10,6 @@ EOF
 ip addr add 10.255.0.1/32 dev lo
 sysctl -qw net.ipv4.ip_forward=1
 nft -f /stage/l1/nftables.nft
-mkdir -p /sys/fs/cgroup/init
-for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done
-echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
 cat > /etc/mvos/mvos.toml <<'EOF'
 [global]
 kernel = "/stage/images/vmlinux"

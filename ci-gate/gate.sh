@@ -59,15 +59,23 @@ rm -f "$bundle" "$bundle.sha256" "$bundle.rejected"
 tier2
 step "package"
 ./deploy/package.sh
+reject() {
+  mv "$bundle" "$bundle.rejected"
+  rm -f "$bundle.sha256"
+  echo "the bundle failed on a real host; kept as $bundle.rejected" >&2
+  exit 1
+}
 # Both Alpine releases an operator is likely to create the VM from.
 for image in $(awk '/^alpine-cloud/{n = split($4, p, "/"); print p[n]}' versions.lock); do
   step "tier 3: install the bundle on a fresh VM ($image), run jobs, reboot"
   if ! IMAGE="$PWD/.cache/dl/$image" ./ci-gate/vm-install.sh "$bundle"; then
-    mv "$bundle" "$bundle.rejected"
-    rm -f "$bundle.sha256"
-    echo "the bundle failed on a real VM; kept as $bundle.rejected" >&2
-    exit 1
+    reject
   fi
 done
+lock() { awk -v n="$1" '$1 == n {k = split($4, p, "/"); print p[k]}' versions.lock; }
+step "tier 3: the same in a privileged Alpine container, as on Proxmox VE"
+if ! IMAGE="$PWD/.cache/dl/$(lock lxc-host)" LXC="$PWD/.cache/dl/$(lock lxc-template)" ./ci-gate/vm-install.sh "$bundle"; then
+  reject
+fi
 echo
 echo "all gates passed: $bundle"
