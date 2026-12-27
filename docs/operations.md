@@ -11,7 +11,7 @@
 ## 2. 安裝（L1 VM）
 
 ```sh
-tar -xzf mvos-0.1.6.tar.gz && cd mvos-0.1.6
+tar -xzf mvos-0.1.7.tar.gz && cd mvos-0.1.7
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
