@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.1.7.tar.gz /root/mvos-0.1.7.tar.gz
+pct push 101 mvos-0.1.8.tar.gz /root/mvos-0.1.8.tar.gz
 pct enter 101                     # 接著照第 2 節安裝
 ```
 
@@ -53,7 +53,7 @@ pct enter 101                     # 接著照第 2 節安裝
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.1.7.tar.gz && cd mvos-0.1.7
+tar -xzf mvos-0.1.8.tar.gz && cd mvos-0.1.8
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
