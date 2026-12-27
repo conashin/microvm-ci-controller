@@ -1,4 +1,5 @@
 mod certs;
+mod cgroup;
 mod config;
 mod images;
 mod manager;
@@ -7,6 +8,7 @@ mod provider;
 mod runner;
 mod scheduler;
 mod selftest;
+mod status;
 mod storage;
 mod sys;
 mod vm;
@@ -22,8 +24,9 @@ use tokio::sync::Notify;
 
 use crate::config::{Config, RestoreMode};
 use crate::runner::Shared;
+use crate::status::{State, Status};
 
-const USAGE: &str = "usage: mvos-controller [--config FILE] <run | bake | selftest | check-config | cleanup>";
+const USAGE: &str = "usage: mvos-controller [--config FILE] <run | status | bake | selftest | check-config | cleanup>";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -41,7 +44,9 @@ async fn main() -> Result<()> {
                 println!("mvos-controller {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "run" | "bake" | "selftest" | "check-config" | "cleanup" if command.is_none() => command = Some(a),
+            "run" | "status" | "bake" | "selftest" | "check-config" | "cleanup" if command.is_none() => {
+                command = Some(a)
+            }
             _ => bail!("{USAGE}"),
         }
     }
@@ -51,6 +56,9 @@ async fn main() -> Result<()> {
         println!("{}: ok, {} repo(s)", path.display(), cfg.repos.len());
         return Ok(());
     }
+    if command == "status" {
+        return status::show(&cfg.global);
+    }
 
     let _lock = lock(&cfg.global.state_dir)?;
     cleanup_host(&cfg).await;
@@ -58,6 +66,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     net::require_firewall().await?;
+    if cfg.global.cgroups {
+        cgroup::delegate(Path::new(cgroup::ROOT))?;
+    }
+    let started = sys::unix_now();
+    if command == "run" {
+        Status::new(&cfg.global, State::Starting, started).save(&cfg.global.state_dir);
+    }
 
     let shared = build_shared(cfg, command == "run").await?;
     if command == "selftest" {
@@ -81,7 +96,7 @@ async fn main() -> Result<()> {
     }
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
-    manager::Manager::new(shared)
+    manager::Manager::new(shared, started)
         .run(nudge, async move {
             tokio::select! {
                 _ = term.recv() => {}

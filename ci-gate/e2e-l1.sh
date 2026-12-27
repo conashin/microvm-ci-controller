@@ -23,11 +23,6 @@ EOF
 echo "add element inet mvos allow4 { $GITEA_IP . 3000 }" > /etc/mvos/nft.d/gitea.nft
 nft -f /stage/l1/nftables.nft
 
-# cgroup v2: processes must leave the root before controllers can be delegated.
-mkdir -p /sys/fs/cgroup/init
-for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done
-echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
-
 RUSTFS_SECRET_KEY=$(head -c18 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export RUSTFS_ACCESS_KEY=e2eroot RUSTFS_SECRET_KEY
 mkdir -p /var/lib/mvos/rustfs
@@ -372,8 +367,15 @@ for _ in $(seq 30); do listed >/dev/null || break; sleep 1; done
 check "the controller removed it" sh -c '! curl -sf -H "Authorization: token $GITEA_TOKEN" "$GITEA_URL/api/v1/repos/ci/alpha/actions/runners" | grep -q -- -99-dead00'
 check "and said so" grep -q 'removed its leftover registration' /var/log/mvos/controller.log
 
+echo "== status"
+mvos-controller --config /etc/mvos/mvos.toml status || true
+check "status reports the running controller and its runners" sh -c 'mvos-controller --config /etc/mvos/mvos.toml status | grep -q "mvos: [12] of max 2, min_idle 1"'
+check "status lists the last results" sh -c 'mvos-controller --config /etc/mvos/mvos.toml status | grep -A9 "^last results" | grep -q "ci/"'
+check "VMs are confined although this host is a container" grep -qv max /sys/fs/cgroup/mvos/s*/memory.max
+
 echo "== shutdown leaves nothing behind"
 kill -TERM $CTL; wait $CTL || true
+check "status fails once the controller is gone" sh -c '! mvos-controller --config /etc/mvos/mvos.toml status'
 check "no namespaces" test -z "$(ip netns list)"
 check "no firecracker processes" sh -c '! pgrep -x firecracker'
 check "no jails" sh -c '! ls /var/lib/mvos/jail/firecracker/* 2>/dev/null | grep -q .'

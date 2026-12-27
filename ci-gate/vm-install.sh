@@ -2,6 +2,8 @@
 # Tier 3: install the real bundle on a real Alpine VM, the way the docs say,
 # run a job on it, reboot it and run another. Needs /dev/kvm with nesting.
 #   [IMAGE=/path/to/alpine.qcow2] ci-gate/vm-install.sh dist/mvos-<version>.tar.gz
+# With LXC=/path/to/template.tar.xz, IMAGE is an Ubuntu VM that stands in for
+# Proxmox VE, and the bundle goes into a privileged Alpine container on it.
 set -eu
 cd "$(dirname "$0")/.."
 bundle=$(realpath "${1:?usage: ci-gate/vm-install.sh BUNDLE}")
@@ -37,8 +39,13 @@ token=$(docker exec -u git $gitea gitea admin user generate-access-token --usern
 ./deploy/fetch.sh
 kernel=$PWD/.cache/dl/$(awk '$1 == "vmlinux-test" {n = split($4, p, "/"); print p[n]}' versions.lock)
 
+if [ -n "${LXC:-}" ]; then
+  set -- -v "$LXC":/template.tar.xz:ro -v "$PWD/docs/operations.md":/operations.md:ro
+else
+  set --
+fi
 docker run --rm --name $vm --network $net --device /dev/kvm \
   -v "$kernel":/test-vmlinux:ro \
-  -v "$bundle":/bundle.tar.gz:ro -v "$image":/base.qcow2:ro -v "$PWD/ci-gate":/gate:ro \
+  "$@" -v "$bundle":/bundle.tar.gz:ro -v "$image":/base.qcow2:ro -v "$PWD/ci-gate":/gate:ro \
   -e GITEA_URL=http://$gitea_ip:3000 -e GITEA_IP=$gitea_ip -e GITEA_TOKEN="$token" \
   mvos-vmtest bash /gate/vm-install-inner.sh

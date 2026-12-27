@@ -2,16 +2,58 @@
 
 ## 1. 前置（Proxmox VE）
 
-1. 把部署包裡的 `preflight-pve.sh` 放到 PVE 上執行：`./preflight-pve.sh`。
+宿主可以是 VM 或特權 LXC 容器，之後的步驟相同。**建議用 VM**：
+
+| | VM（建議） | 特權 LXC |
+|---|---|---|
+| 隔離 | 逃出 MicroVM 的工作還隔著一台 VM | MicroVM 直接跑在 PVE 的 kernel 上；容器內的 root 形同 PVE 的 root |
+| 虛擬化層數 | 兩層 | 一層，較快 |
+| kernel | Alpine 自己的 | PVE 的；PVE 更新 kernel 後會自動重新 bake |
+
+### 用 VM
+
+1. 把部署包裡的 `preflight-pve.sh` 放到 PVE 上執行：`./preflight-pve.sh <VMID>`。
 2. 建一台 Alpine 3.24 或 3.25 VM：CPU type `host`、關閉 balloon。
    兩版的安裝測試都通過；但 3.25 的 kernel 7.3 不在 Firecracker 測試過的清單內（3.24 是 6.18），求穩選 3.24。
    磁碟開啟 discard。RAM 要大於 `memory_budget_mib` 加上約 4 GB。
 3. 建議再用 PVE 防火牆限制這台 VM 的對外連線（第二道防線）。
 
-## 2. 安裝（L1 VM）
+### 用特權 LXC
+
+在 PVE 上以 `root@pam` 執行。ID、storage、bridge、容量換成您的；`--memory` 要大於 `memory_budget_mib` 加上約 4 GB。
 
 ```sh
-tar -xzf mvos-0.1.7.tar.gz && cd mvos-0.1.7
+pveam update && pveam available --section system | grep alpine-3.24
+pveam download local alpine-3.24-default_20261105_amd64.tar.xz
+pct create 101 local:vztmpl/alpine-3.24-default_20261105_amd64.tar.xz --hostname mvos \
+  --ostype alpine --unprivileged 0 --features nesting=1 --dev0 /dev/kvm --dev1 /dev/net/tun \
+  --cores 16 --memory 40960 --swap 0 --rootfs local-zfs:200 --net0 name=eth0,bridge=vmbr0,ip=dhcp --onboot 1
+```
+
+再把這兩行加到 `/etc/pve/lxc/101.conf`（有快照時要放在第一個 `[` 之前）：
+
+```
+lxc.cap.drop:
+lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
+```
+
+第一行清空 Alpine 容器預設收走的權限（jailer 需要其中的 `mknod`），第二行把真正危險的收回去。然後：
+
+```sh
+./preflight-pve.sh 101
+pct start 101
+pct push 101 mvos-0.1.8.tar.gz /root/mvos-0.1.8.tar.gz
+pct enter 101                     # 接著照第 2 節安裝
+```
+
+- `nesting=1` 是 jailer 切換 root（`pivot_root`）與建立網路 namespace 所需；AppArmor 仍然開著，不要改成 `unconfined`。
+- PVE 的 `kvm_intel nested` 若開著，job 有機會在 PVE 的 kernel 上再開 VM。這台 PVE 沒有其他 VM 需要巢狀虛擬化時，建議關掉。
+- 範本沒有 SSH 伺服器；`ADMIN_CIDR` 仍要填，之後裝了才用得到。
+
+## 2. 安裝（L1 VM 或容器）
+
+```sh
+tar -xzf mvos-0.1.8.tar.gz && cd mvos-0.1.8
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -36,7 +78,7 @@ mvos-controller selftest
 mvos-controller check-config
 rc-update add mvos-controller default
 rc-service mvos-controller start
-tail -f /var/log/mvos/controller.log
+mvos-controller status            # 詳細記錄在 /var/log/mvos/controller.log
 ```
 
 改設定後 `rc-service mvos-controller restart`。重啟會中斷執行中的 job。
@@ -87,6 +129,8 @@ Guest 是 Ubuntu 24.04，內建 Docker（含 Buildx、Compose）、Node.js 26、
 
 ## 5. 查結果與排錯
 
+- `mvos-controller status`：控制器狀態、各 pool 的 runner 與排隊數、平台連線錯誤、最近 5 個結果。
+  控制器沒在跑或卡住時，結束碼不是 0，可直接給監控用。同樣的資料在 `/var/lib/mvos/status.json`。
 - `/var/lib/mvos/results.jsonl`：每個 job 的閘門結果（`passed`、`conclusion`、`timed_out`）。
 - `/var/lib/mvos/logs/s<slot>.log`：各 slot 最近一台 VM 的序列埠輸出。
 - **Runner 一啟動就退出**：`/var/log/mvos/controller.log` 會印出 `the runner quit without running a job` 和它最後的輸出；

@@ -12,7 +12,8 @@ use crate::net;
 use crate::provider::{self, QueuedJob, Runner};
 use crate::runner::{self, Control, RunnerSpec, Shared, Update};
 use crate::scheduler::{self, PoolState};
-use crate::sys::random_hex;
+use crate::status::{self, State, Status};
+use crate::sys::{random_hex, unix_now};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
@@ -69,11 +70,19 @@ pub struct Manager {
     updates_tx: mpsc::Sender<Update>,
     updates_rx: mpsc::Receiver<Update>,
     turn: usize,
+    /// Unix time the controller started.
+    started: u64,
+    /// For `status`: what stops all repos, what stops one, and jobs waiting per pool.
+    problem: Option<String>,
+    errors: Vec<Option<String>>,
+    waiting: Vec<Vec<u32>>,
 }
 
 impl Manager {
-    pub fn new(shared: Arc<Shared>) -> Self {
+    pub fn new(shared: Arc<Shared>, started: u64) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel(256);
+        let errors = vec![None; shared.cfg.repos.len()];
+        let waiting = shared.cfg.repos.iter().map(|r| vec![0; r.pools.len()]).collect();
         Self {
             shared,
             runners: BTreeMap::new(),
@@ -82,6 +91,10 @@ impl Manager {
             updates_tx,
             updates_rx,
             turn: 0,
+            started,
+            problem: None,
+            errors,
+            waiting,
         }
     }
 
@@ -103,9 +116,64 @@ impl Manager {
                 }
                 _ = &mut shutdown => break,
             }
+            self.report(State::Running);
         }
         self.stop_all().await;
+        status::clear(&self.shared.cfg.global.state_dir);
         Ok(())
+    }
+
+    /// Tell `mvos-controller status` what is going on.
+    fn report(&self, state: State) {
+        let cfg = &self.shared.cfg;
+        // Instants only make sense inside this process.
+        let ago = |t: Instant| unix_now().saturating_sub(t.elapsed().as_secs());
+        let pool = |ri: usize, pi: usize, p: &crate::config::Pool| status::Pool {
+            label: p.label.clone(),
+            min_idle: p.min_idle,
+            max: p.max,
+            queued: self.waiting[ri][pi],
+            paused_until: self
+                .backoff
+                .get(&(ri, pi))
+                .and_then(|b| b.until?.checked_duration_since(Instant::now()))
+                .map(|left| unix_now() + left.as_secs()),
+            runners: self
+                .runners
+                .iter()
+                .filter(|(_, a)| a.repo == ri && a.pool == pi)
+                .map(|(&slot, a)| status::Runner {
+                    name: a.name.clone(),
+                    slot,
+                    phase: format!("{:?}", a.phase).to_lowercase(),
+                    since: ago(a.since),
+                })
+                .collect(),
+        };
+        let mut status = Status::new(&cfg.global, state, self.started);
+        status.problem = self.problem.clone();
+        status.memory_mib = self.runner_memory()
+            + cfg.builder.as_ref().map_or(0, |b| b.memory_mib as u64) * self.running_builders().count() as u64;
+        status.repos = cfg
+            .repos
+            .iter()
+            .enumerate()
+            .map(|(ri, r)| status::Repo {
+                name: r.name.clone(),
+                error: self.errors[ri].clone(),
+                builder: self.running_builders().any(|b| b == ri),
+                pools: r.pools.iter().enumerate().map(|(pi, p)| pool(ri, pi, p)).collect(),
+            })
+            .collect();
+        status.save(&cfg.global.state_dir);
+    }
+
+    fn running_builders(&self) -> impl Iterator<Item = usize> {
+        self.builders.iter().filter(|(_, b)| !b.task.is_finished()).map(|(&repo, _)| repo)
+    }
+
+    fn runner_memory(&self) -> u64 {
+        self.runners.values().map(|a| self.shared.cfg.repos[a.repo].pools[a.pool].memory_mib as u64).sum()
     }
 
     fn apply(&mut self, update: Update) -> bool {
@@ -148,8 +216,9 @@ impl Manager {
     }
 
     async fn reconcile(&mut self) {
-        if let Err(e) = net::require_firewall().await {
-            tracing::error!("{e:#}");
+        self.problem = net::require_firewall().await.err().map(|e| format!("{e:#}"));
+        if let Some(e) = &self.problem {
+            tracing::error!("{e}");
             return;
         }
         let shared = self.shared.clone();
@@ -162,15 +231,20 @@ impl Manager {
         }
         let mut queued: Vec<Vec<QueuedJob>> = Vec::new();
         for (i, client) in shared.clients.iter().enumerate() {
+            self.errors[i] = None;
             match client.runners().await {
                 Ok(seen) => {
                     self.observe(i, &seen);
                     self.delete_orphans(i, &seen).await;
                 }
-                Err(e) => tracing::warn!(repo = client.repo, "listing runners: {e:#}"),
+                Err(e) => {
+                    tracing::warn!(repo = client.repo, "listing runners: {e:#}");
+                    self.errors[i] = Some(format!("listing runners: {e:#}"));
+                }
             }
             queued.push(client.queued_jobs().await.unwrap_or_else(|e| {
                 tracing::warn!(repo = client.repo, "listing queued jobs: {e:#}");
+                self.errors[i].get_or_insert(format!("listing queued jobs: {e:#}"));
                 Vec::new()
             }));
         }
@@ -202,6 +276,7 @@ impl Manager {
                     queued: waiting[pi],
                 });
             }
+            self.waiting[ri] = waiting;
         }
         // VMs on their way out still hold their memory.
         let stopping = self.runners.values().filter(|a| a.phase == Phase::Stopping);
@@ -332,12 +407,7 @@ impl Manager {
                     b.control.send_modify(|c| c.stop = true);
                 }
                 None if needed => {
-                    let used: u64 = self
-                        .runners
-                        .values()
-                        .map(|a| self.shared.cfg.repos[a.repo].pools[a.pool].memory_mib as u64)
-                        .sum::<u64>()
-                        + cfg.memory_mib as u64 * (self.builders.len() as u64 + 1);
+                    let used = self.runner_memory() + cfg.memory_mib as u64 * (self.builders.len() as u64 + 1);
                     if used > self.shared.cfg.global.memory_budget_mib {
                         tracing::warn!(repo = self.shared.cfg.repos[repo].name, "no memory for its builder yet");
                         continue;
@@ -389,6 +459,7 @@ impl Manager {
         for b in self.builders.values() {
             b.control.send_modify(|c| c.stop = true);
         }
+        self.report(State::Stopping);
         let _ = tokio::time::timeout(Duration::from_secs(60), async {
             while !self.runners.is_empty() {
                 match self.updates_rx.recv().await {
