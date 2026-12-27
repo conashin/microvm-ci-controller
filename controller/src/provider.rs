@@ -1,6 +1,6 @@
 //! GitHub Actions and Gitea Actions, reduced to what the controller needs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -178,7 +178,29 @@ impl Client {
                 break;
             }
         }
+        if self.kind == ProviderKind::Gitea && all.iter().any(|r| r.online && !r.busy) {
+            // Gitea's flag only means "reported in the last 10 seconds", about as
+            // often as a runner with a silent job reports and as we poll. Its job
+            // list says which runners really have one.
+            let working = self.gitea_working_runners().await?;
+            for r in all.iter_mut().filter(|r| r.online) {
+                r.busy |= working.contains(&r.id);
+            }
+        }
         Ok(all)
+    }
+
+    async fn gitea_working_runners(&self) -> Result<HashSet<u64>> {
+        let mut ids = HashSet::new();
+        for page in 1..=20 {
+            let path = format!("actions/jobs?status=in_progress&limit=50&page={page}");
+            let jobs = self.get::<JobList>(&path).await?.jobs.unwrap_or_default();
+            ids.extend(jobs.iter().filter_map(|j| j.runner_id));
+            if jobs.len() < 50 {
+                break;
+            }
+        }
+        Ok(ids)
     }
 
     pub async fn queued_jobs(&self) -> Result<Vec<QueuedJob>> {
@@ -405,6 +427,51 @@ mod tests {
         std::fs::remove_file(token).unwrap();
     }
 
+    /// A Gitea client for `app`, and the directory holding its token.
+    async fn gitea_client(name: &str, app: Router) -> (Client, std::path::PathBuf) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("mvos-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token"), "t").unwrap();
+        let repo: Repo = toml::from_str(&format!(
+            "name = \"alice/app\"\nprovider = \"gitea\"\napi_url = \"{url}\"\ntoken_file = \"{}\"\n[[pool]]\nlabel = \"l\"\nvcpus = 1\nmemory_mib = 1024\ndisk_gib = 4\nmax = 1\n",
+            dir.join("token").display()
+        ))
+        .unwrap();
+        (Client::new(&repo).unwrap(), dir)
+    }
+
+    #[tokio::test]
+    async fn gitea_runner_with_a_silent_job_is_busy() {
+        let app = Router::new()
+            .route(
+                "/api/v1/repos/alice/app/actions/runners",
+                get(|| async {
+                    Json(json!({"total_count": 3, "runners": [
+                        {"id": 7, "name": "silent", "busy": false, "status": "online"},
+                        {"id": 8, "name": "idle", "busy": false, "status": "online"},
+                        {"id": 9, "name": "dead", "busy": false, "status": "offline"}
+                    ]}))
+                }),
+            )
+            .route(
+                "/api/v1/repos/alice/app/actions/jobs",
+                get(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                    assert!(q.unwrap_or_default().contains("status=in_progress"));
+                    Json(json!({"total_count": 2, "jobs": [
+                        {"status": "in_progress", "runner_id": 7, "runner_name": "silent"},
+                        {"status": "in_progress", "runner_id": 9, "runner_name": "dead"}
+                    ]}))
+                }),
+            );
+        let (client, dir) = gitea_client("gitea-busy-test", app).await;
+        let busy: Vec<bool> = client.runners().await.unwrap().iter().map(|r| r.busy).collect();
+        assert_eq!(busy, [true, false, false]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn gitea_verdict_survives_the_runner_being_deleted() {
         let app = Router::new().route(
@@ -416,18 +483,7 @@ mod tests {
                 ]}))
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = std::env::temp_dir().join(format!("mvos-gitea-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("token"), "t").unwrap();
-        let repo: Repo = toml::from_str(&format!(
-            "name = \"alice/app\"\nprovider = \"gitea\"\napi_url = \"{url}\"\ntoken_file = \"{}\"\n[[pool]]\nlabel = \"l\"\nvcpus = 1\nmemory_mib = 1024\ndisk_gib = 4\nmax = 1\n",
-            dir.join("token").display()
-        ))
-        .unwrap();
-        let client = Client::new(&repo).unwrap();
+        let (client, dir) = gitea_client("gitea-test", app).await;
         let runner = Credential::Gitea { runner_file: r#"{"id": 7}"#.into() };
         assert_eq!(client.job_conclusion("gone", &runner, None).await.unwrap().as_deref(), Some("success"));
         std::fs::remove_dir_all(dir).unwrap();
