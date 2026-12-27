@@ -18,7 +18,7 @@ const RESULTS_SHOWN: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
-    /// Baking snapshots, no runners yet.
+    /// Preparing images and snapshots, no runners yet.
     Starting,
     Running,
     Stopping,
@@ -169,7 +169,7 @@ fn render(status: &Status, results: &[Value], now: u64) -> String {
     // Writing to a String cannot fail.
     let mut line = |text: String| writeln!(out, "{text}").unwrap_or_default();
     let state = match status.state {
-        State::Starting => "starting (baking snapshots)",
+        State::Starting => "starting (preparing images and snapshots)",
         State::Running => "running",
         State::Stopping => "stopping",
     };

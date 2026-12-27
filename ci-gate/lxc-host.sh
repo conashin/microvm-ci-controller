@@ -12,7 +12,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 # Keep standard input for the settings read below.
 apt-get -qq update </dev/null >/dev/null
-apt-get -qq install -y --no-install-recommends lxc dnsmasq-base apparmor xz-utils </dev/null >/dev/null
+apt-get -qq install -y --no-install-recommends lxc lxc-templates dnsmasq-base apparmor xz-utils </dev/null >/dev/null
 [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ] || { echo "AppArmor is off; this would prove little" >&2; exit 1; }
 mkdir -p "$dir/rootfs"
 tar -xJpf "$template" --numeric-owner -C "$dir/rootfs"
