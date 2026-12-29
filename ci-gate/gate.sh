@@ -1,6 +1,6 @@
 #!/bin/sh
 # The build-time CI gate. A deploy bundle is produced only if every tier passes.
-#   ci-gate/gate.sh          tier 1 (no KVM), tier 2 (KVM), package, tier 3 (nested KVM)
+#   ci-gate/gate.sh          tier 1 (no KVM), tiers 2 and 3 (nested KVM), package
 #   ci-gate/gate.sh tier1    static checks only
 set -eu
 cd "$(dirname "$0")/.."
@@ -51,7 +51,7 @@ fi
 docker run --rm --device /dev/kvm alpine:3.24 test -w /dev/kvm ||
   { echo "tier 2 needs /dev/kvm; no bundle produced" >&2; exit 1; }
 grep -qs '[Y1]' /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested ||
-  { echo "tier 3 needs nested KVM; no bundle produced" >&2; exit 1; }
+  { echo "tiers 2 and 3 need nested KVM; no bundle produced" >&2; exit 1; }
 # Only this version's: bundles of earlier releases stay usable.
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' controller/Cargo.toml | head -1)
 bundle=dist/mvos-$version.tar.gz

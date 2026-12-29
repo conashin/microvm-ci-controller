@@ -54,7 +54,7 @@ if [ -n "$ct" ]; then
   then ok "cpu and memory limits can be delegated"
   else bad "no cpu and memory cgroup controllers in this container"; fi
   case $(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null) in
-    Y | 1) info "the host has nested KVM on, so jobs may start VMs on the host's kernel; turn it off there if no VM needs it" ;;
+    Y | 1) info "the host has nested KVM on; jobs see it only in pools with nested_virtualization = true" ;;
   esac
 fi
 case $(uname -r) in

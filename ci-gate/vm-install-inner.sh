@@ -99,6 +99,8 @@ fi
 check "preflight passes" vm 'cd /root/mvos-* && ./preflight-l1.sh'
 vm 'cd /root/mvos-* && ./preflight-l1.sh' || true
 if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "install.sh"; else fail "install.sh"; exit 1; fi
+# preflight had already loaded the module, with nested KVM on.
+[ -n "$lxc" ] || check "nested KVM is off by default" vm 'grep -q "[N0]" /sys/module/kvm_*/parameters/nested'
 if vm 'mvos-controller selftest'; then
   pass "selftest with the installed example config"
 else
@@ -187,8 +189,10 @@ pass "job passes after a reboot"
 check "snapshots were reused after the reboot" test "$(baked)" = "$before"
 
 echo "== upgrade: run the installer again over the running system"
-if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "install.sh again"; else fail "install.sh again"; fi
+[ -n "$lxc" ] && nested= || nested=NESTED=1
+if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' '$nested' ./l1/install.sh'; then pass "install.sh again"; else fail "install.sh again"; fi
 check "the controller is running again" vm 'rc-service mvos-controller status'
+[ -n "$lxc" ] || check "NESTED=1 turned nested KVM on" vm 'grep -q "[Y1]" /sys/module/kvm_*/parameters/nested'
 check "the configuration was kept" vm 'grep -q ci/app /etc/mvos/mvos.toml'
 check "the image cache is running after the upgrade" vm 'rc-service mvos-registry status'
 wait_for 700 "a warm runner after the upgrade" idle

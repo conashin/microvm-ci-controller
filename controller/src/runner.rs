@@ -43,7 +43,7 @@ impl Shared {
 
     pub fn flavor(&self, repo: usize, pool: usize) -> Flavor {
         let p = &self.cfg.repos[repo].pools[pool];
-        Flavor { vcpus: p.vcpus, memory_mib: p.memory_mib, disk_gib: p.disk_gib }
+        Flavor { vcpus: p.vcpus, memory_mib: p.memory_mib, disk_gib: p.disk_gib, nested: p.nested_virtualization }
     }
 
     fn certs(&self, repo: usize) -> Result<Bundle> {
@@ -396,7 +396,7 @@ async fn serve_builder(shared: &Shared, repo: usize, control: &mut watch::Receiv
     if !cache.exists() {
         images::make_ext4(&cache, b.cache_disk_gib).await?;
     }
-    let size = Size { vcpus: b.vcpus, memory_mib: b.memory_mib };
+    let size = Size { vcpus: b.vcpus, memory_mib: b.memory_mib, nested: false };
     let blank = shared.images.blank_disk(2).await?;
     let disks = Disks { scratch: &blank, cache: Some(&cache), snapshot: None };
     let slot = shared.builder_slot(repo);

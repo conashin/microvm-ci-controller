@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 
@@ -52,6 +52,9 @@ async fn main() -> Result<()> {
     }
     let command = command.context(USAGE)?;
     let cfg = Config::load(&path)?;
+    if matches!(command.as_str(), "run" | "bake" | "selftest" | "check-config") {
+        require_nested_kvm(&cfg)?;
+    }
     if command == "check-config" {
         println!("{}: ok, {} repo(s)", path.display(), cfg.repos.len());
         return Ok(());
@@ -79,10 +82,9 @@ async fn main() -> Result<()> {
         return selftest::run(&shared).await;
     }
     if command == "bake" || shared.cfg.global.restore == RestoreMode::Snapshot {
-        let flavors: BTreeSet<(u8, u32, u32)> =
-            shared.cfg.repos.iter().flat_map(|r| r.pools.iter().map(|p| (p.vcpus, p.memory_mib, p.disk_gib))).collect();
-        for (vcpus, memory_mib, disk_gib) in flavors {
-            let flavor = images::Flavor { vcpus, memory_mib, disk_gib };
+        let pools = shared.cfg.repos.iter().enumerate().flat_map(|(ri, r)| (0..r.pools.len()).map(move |pi| (ri, pi)));
+        let flavors: BTreeSet<images::Flavor> = pools.map(|(ri, pi)| shared.flavor(ri, pi)).collect();
+        for flavor in flavors {
             shared.images.bake(flavor, shared.bake_slot()).await?;
         }
     }
@@ -104,6 +106,26 @@ async fn main() -> Result<()> {
             }
         })
         .await
+}
+
+/// A pool with `nested_virtualization` needs a host whose KVM offers it. Without
+/// this check its guests would start and just not find the CPU feature.
+fn require_nested_kvm(cfg: &Config) -> Result<()> {
+    let Some((repo, pool)) =
+        cfg.repos.iter().find_map(|r| r.pools.iter().find(|p| p.nested_virtualization).map(|p| (&r.name, &p.label)))
+    else {
+        return Ok(());
+    };
+    let on = ["kvm_intel", "kvm_amd"].iter().any(|module| {
+        std::fs::read_to_string(format!("/sys/module/{module}/parameters/nested"))
+            .is_ok_and(|v| matches!(v.trim(), "Y" | "1"))
+    });
+    ensure!(
+        on,
+        "{repo} pool {pool:?} sets nested_virtualization, but nested KVM is off on this host. In a VM, run \
+         install.sh again with NESTED=1; in a container, turn it on in the host's KVM module (see README.md)"
+    );
+    Ok(())
 }
 
 async fn build_shared(cfg: Config, online: bool) -> Result<Arc<Shared>> {

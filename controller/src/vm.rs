@@ -51,6 +51,16 @@ pub fn parse_console_line(line: &str) -> Option<GuestEvent> {
 pub struct Size {
     pub vcpus: u8,
     pub memory_mib: u32,
+    /// Show the guest the CPU's virtualisation extensions.
+    pub nested: bool,
+}
+
+/// CPUID bits a guest must not see unless it may run VMs: VMX on Intel, SVM on
+/// AMD. KVM refuses the instructions to a guest without the bit, so this holds
+/// even where the host has nested KVM on. Both leaves exist on either vendor.
+fn hide_virtualization() -> Value {
+    let clear = |leaf: &str, bitmap: &str| json!({"leaf": leaf, "subleaf": "0x0", "flags": 0, "modifiers": [{"register": "ecx", "bitmap": bitmap}]});
+    json!({"cpuid_modifiers": [clear("0x1", "0b0xxxxx"), clear("0x80000001", "0b0xx")]})
 }
 
 /// Files placed in the chroot before Firecracker starts.
@@ -196,6 +206,9 @@ impl Vm {
         self.api("PUT", "/mmds/config", json!({"version": "V2", "network_interfaces": ["eth0"]})).await?;
         self.api("PUT", "/entropy", json!({})).await?;
         self.api("PUT", "/machine-config", json!({"vcpu_count": size.vcpus, "mem_size_mib": size.memory_mib})).await?;
+        if !size.nested {
+            self.api("PUT", "/cpu-config", hide_virtualization()).await?;
+        }
         if free_page_reporting {
             // A balloon that never inflates: the guest reports free pages and Firecracker drops them.
             self.api("PUT", "/balloon", json!({"amount_mib": 0, "deflate_on_oom": true, "free_page_reporting": true}))

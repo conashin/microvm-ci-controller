@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 ./deploy/fetch.sh
 ctx=.cache/rootfs-context
 rm -rf "$ctx" && mkdir -p "$ctx" dist
-cp guest/Dockerfile guest/init guest/agent guest/job-started.sh guest/buildctl guest/mvos-s3 \
+cp guest/Dockerfile guest/init guest/agent guest/job-started.sh guest/kvm-check guest/buildctl guest/mvos-s3 \
    guest/mvos-cache-opts guest/buildkitd.toml "$ctx"/
 cp .cache/dl/actions-runner-linux-x64-*.tar.gz "$ctx"/actions-runner.tar.gz
 cp .cache/dl/gitea-runner-*-linux-amd64.xz "$ctx"/gitea-runner.xz

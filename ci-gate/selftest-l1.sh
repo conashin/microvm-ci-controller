@@ -26,6 +26,13 @@ token_file = "/dev/null"
   memory_mib = 1024
   disk_gib = 2
   max = 1
+  [[repo.pool]]
+  label = "mvos-kvm"
+  vcpus = 1
+  memory_mib = 1024
+  disk_gib = 2
+  max = 1
+  nested_virtualization = true
 EOF
 mvos-controller --config /etc/mvos/mvos.toml selftest || {
   for f in /var/lib/mvos/logs/*; do echo "--- $f"; tail -n 30 "$f"; done; exit 1; }

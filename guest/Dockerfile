@@ -70,7 +70,7 @@ RUN useradd --create-home --uid 1001 --shell /bin/bash runner \
  && mkdir -p /overlay /cache
 
 COPY init /sbin/mvos-init
-COPY agent job-started.sh /usr/local/lib/mvos/
+COPY agent job-started.sh kvm-check /usr/local/lib/mvos/
 COPY buildctl mvos-s3 mvos-cache-opts /usr/local/bin/
 COPY buildkitd.toml /etc/buildkit/buildkitd.toml
 RUN chmod 0755 /sbin/mvos-init /usr/local/lib/mvos/* /usr/local/bin/buildctl /usr/local/bin/mvos-*

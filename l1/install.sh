@@ -3,6 +3,8 @@
 # container, from an unpacked deploy bundle.
 #   ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 # ADMIN_CIDR is who may still reach SSH once the firewall is on.
+# NESTED=1 (VM only) lets pools with nested_virtualization run VMs in their jobs;
+# NESTED=0 turns it off again. An upgrade keeps the setting.
 set -eu
 bundle=$(cd "$(dirname "$0")/.." && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -12,14 +14,19 @@ WAN=${WAN:-$(ip -4 route show default | awk '{print $5; exit}')}
 [ -n "$WAN" ] || { echo "no default route; set WAN=<interface>" >&2; exit 1; }
 (cd "$bundle" && sha256sum -c SHA256SUMS >/dev/null) || { echo "bundle is damaged" >&2; exit 1; }
 
+case ${NESTED:-0} in 0 | 1) ;; *) echo "NESTED must be 0 or 1" >&2; exit 1 ;; esac
+kvm=
 if tr '\0' '\n' < /proc/1/environ | grep -q '^container=lxc'; then
+  [ -z "${NESTED:-}" ] || { echo "NESTED does nothing in a container: set it in the KVM module of the host" >&2; exit 1; }
   # The kernel, its modules and most of what can be wrong belong to the host.
   "$bundle"/preflight-l1.sh || exit 1
 else
-  # Guests run without nested virtualisation of their own.
   kvm=kvm_intel
   grep -qw svm /proc/cpuinfo && kvm=kvm_amd
-  printf 'options %s nested=0\n' "$kvm" > /etc/modprobe.d/mvos.conf
+  # Off unless asked for: it lets guests reach more of this kernel.
+  nested=${NESTED:-$(sed -n 's/^options .* nested=//p' /etc/modprobe.d/mvos.conf 2>/dev/null || true)}
+  nested=${nested:-0}
+  printf 'options %s nested=%s\n' "$kvm" "$nested" > /etc/modprobe.d/mvos.conf
   for m in "$kvm" tun dummy; do
     grep -qx "$m" /etc/modules || echo "$m" >> /etc/modules
     modprobe "$m" || echo "warning: cannot load $m" >&2
@@ -38,6 +45,15 @@ running=
 if rc-service -e mvos-controller 2>/dev/null && rc-service -q mvos-controller status >/dev/null 2>&1; then
   running=1
   rc-service mvos-controller stop
+fi
+
+# The module takes its options when it loads, and preflight-l1.sh or an earlier
+# version may have loaded it with others.
+if [ -n "$kvm" ]; then
+  case $nested$(cat "/sys/module/$kvm/parameters/nested") in
+    0N | 00 | 1Y | 11) ;;
+    *) { modprobe -r "$kvm" && modprobe "$kvm"; } || echo "warning: reboot to apply nested=$nested" >&2 ;;
+  esac
 fi
 
 install -m 0755 "$bundle"/bin/* /usr/local/bin/
