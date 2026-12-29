@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boots the Alpine VM and drives it over SSH like an operator would. With a
-# container template, the VM is a stand-in for Proxmox VE and `vm` runs commands
-# in an Alpine container on it.
+# container template it starts an Alpine container the way Proxmox VE does, and
+# `vm` runs commands in that.
 set -euo pipefail
 FAILED=0
 pass() { echo "  PASS  $*"; }
@@ -10,8 +10,19 @@ check() { local what=$1; shift; if "$@" >/dev/null 2>&1; then pass "$what"; else
 api() { curl -sS --fail-with-body -H "Authorization: token $GITEA_TOKEN" -H 'content-type: application/json' "$GITEA_URL/api/v1$1" "${@:2}"; }
 
 mkdir /tmp/vm && cd /tmp/vm
-ssh-keygen -q -t ed25519 -N '' -f key
-cat > user-data <<EOF
+if [ -f /template.tar.xz ]; then
+  lxc=1
+  name=container
+  admin=10.0.3.0/24
+  vm() { lxc-attach -n mvos --clear-env -- /bin/sh -lc "$1"; }
+  alive() { lxc-info -n mvos >/dev/null 2>&1; }
+  console() { lxc-info -n mvos; }
+else
+  lxc=
+  name=VM
+  admin=10.0.2.0/24
+  ssh-keygen -q -t ed25519 -N '' -f key
+  cat > user-data <<EOF
 #cloud-config
 disable_root: false
 users:
@@ -20,34 +31,27 @@ users:
 runcmd:
   - sed -i 's/^root:!/root:*/' /etc/shadow
 EOF
-printf 'instance-id: mvos\nlocal-hostname: mvos-l1\n' > meta-data
-genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data
-qemu-img create -q -f qcow2 -b /base.qcow2 -F qcow2 disk.qcow2 30G
-qemu-system-x86_64 -enable-kvm -cpu host -smp 8 -m 7168 -display none -serial file:serial.log \
-  -drive file=disk.qcow2,if=virtio,discard=unmap -drive file=seed.iso,if=virtio,format=raw,readonly=on \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 &
-QEMU=$!
-
-opts=(-i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
-host() { ssh "${opts[@]}" -p 2222 root@127.0.0.1 "$@"; }
-if [ -f /template.tar.xz ]; then
-  lxc=1
-  name=container
-  admin=10.0.3.0/24
-  vm() { host "lxc-attach -n mvos --clear-env -- /bin/sh -lc $(printf %q "$1")"; }
-else
-  lxc=
-  name=VM
-  admin=10.0.2.0/24
-  vm() { host "$1"; }
+  printf 'instance-id: mvos\nlocal-hostname: mvos-l1\n' > meta-data
+  genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data
+  qemu-img create -q -f qcow2 -b /base.qcow2 -F qcow2 disk.qcow2 30G
+  qemu-system-x86_64 -enable-kvm -cpu host -smp 8 -m 7168 -display none -serial file:serial.log \
+    -drive file=disk.qcow2,if=virtio,discard=unmap -drive file=seed.iso,if=virtio,format=raw,readonly=on \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 &
+  QEMU=$!
+  vm() {
+    ssh -i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 \
+      -p 2222 root@127.0.0.1 "$1"
+  }
+  alive() { kill -0 $QEMU 2>/dev/null; }
+  console() { tail -30 serial.log; }
 fi
-wait_up() { # host or vm
+wait_up() {
   for _ in $(seq 120); do
-    kill -0 $QEMU 2>/dev/null || break
-    "$1" true 2>/dev/null && return 0
+    alive || break
+    vm true 2>/dev/null && return 0
     sleep 2
   done
-  echo "the $name did not come up"; tail -30 serial.log; exit 1
+  echo "the $name did not come up"; console; exit 1
 }
 wait_for() { # seconds, description, command...
   local limit=$1 what=$2; shift 2
@@ -58,33 +62,40 @@ wait_for() { # seconds, description, command...
   done
 }
 diag() {
-  echo "---- controller log"; vm 'tail -40 /var/log/mvos/controller.log; rc-status -a; ls /var/lib/mvos/logs; for f in /var/lib/mvos/logs/*; do echo "-- $f"; tail -8 $f; done' || tail -30 serial.log
+  echo "---- controller log"; vm 'tail -40 /var/log/mvos/controller.log; rc-status -a; ls /var/lib/mvos/logs; for f in /var/lib/mvos/logs/*; do echo "-- $f"; tail -8 $f; done' || console
+  job_logs
+}
+job_logs() {
+  for id in $(api '/repos/ci/app/actions/jobs?limit=5' 2>/dev/null | jq -r '.jobs[]?.id'); do
+    echo "---- log of job $id"; api "/repos/ci/app/actions/jobs/$id/logs" 2>/dev/null | tail -40
+  done
 }
 
 echo "== fresh Alpine $name"
-wait_up host
-host 'cloud-init status --wait >/dev/null 2>&1 || true'
 if [ -n "$lxc" ]; then
-  host 'cat > /root/template.tar.xz' < /template.tar.xz
-  host 'cat > /root/lxc-host.sh' < /gate/lxc-host.sh
   # The settings come from the instructions, so those are tested too.
-  grep '^lxc\.' /operations.md | host 'bash /root/lxc-host.sh /root/template.tar.xz 6656'
-  wait_up vm
+  grep '^lxc\.' /operations.md | bash /gate/lxc-host.sh /template.tar.xz 6656
+  wait_up
   wait_for 60 "the container's network" vm 'ip route | grep -q ^default'
-  check "AppArmor confines the container" host 'grep -q enforce /proc/$(lxc-info -n mvos -pH)/attr/current'
+  check "AppArmor confines the container" grep -q enforce "/proc/$(lxc-info -n mvos -pH)/attr/current"
+else
+  wait_up
+  vm 'cloud-init status --wait >/dev/null 2>&1 || true'
 fi
 vm 'cat /etc/alpine-release; uname -r'
 vm 'cat > /root/bundle.tar.gz' < /bundle.tar.gz
 
 echo "== install, following docs/operations.md"
 vm 'cd /root && tar -xzf bundle.tar.gz'
-# Three levels of virtualisation here, two on a real host: guests boot the test
-# kernel instead of the shipped one. Verify the bundle as shipped, then swap.
-vm 'cat > /root/test-vmlinux' < /test-vmlinux
-vm 'cd /root/mvos-*/ && sha256sum -c -s SHA256SUMS && test -s images/vmlinux &&
-  cp /root/test-vmlinux images/vmlinux && grep -v "images/vmlinux$" SHA256SUMS > sums &&
-  sha256sum ./images/vmlinux >> sums && mv sums SHA256SUMS'
-echo "  note  guests boot the 6.18 test kernel, not the shipped Ubuntu kernel"
+if [ -z "$lxc" ]; then
+  # Three levels of virtualisation here, two on a real host: guests boot the test
+  # kernel instead of the shipped one. Verify the bundle as shipped, then swap.
+  vm 'cat > /root/test-vmlinux' < /test-vmlinux
+  vm 'cd /root/mvos-*/ && sha256sum -c -s SHA256SUMS && test -s images/vmlinux &&
+    cp /root/test-vmlinux images/vmlinux && grep -v "images/vmlinux$" SHA256SUMS > sums &&
+    sha256sum ./images/vmlinux >> sums && mv sums SHA256SUMS'
+  echo "  note  guests boot the 6.18 test kernel, not the shipped Ubuntu kernel"
+fi
 check "preflight passes" vm 'cd /root/mvos-* && ./preflight-l1.sh'
 vm 'cd /root/mvos-* && ./preflight-l1.sh' || true
 if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "install.sh"; else fail "install.sh"; exit 1; fi
@@ -101,6 +112,7 @@ vm "cat > /etc/mvos/mvos.toml" <<EOF
 [global]
 max_runners = 2
 memory_budget_mib = 4096
+start_timeout_seconds = 600
 registry_mirror = "local"
 [storage]
 endpoint = "http://10.255.0.1:9000"
@@ -145,10 +157,11 @@ EOF
 }
 passed_jobs() { [ "$(verdicts)" = "$1" ]; }
 
-wait_for 240 "a warm runner" idle
+# Generous: some GitHub machines are many times slower at this depth.
+wait_for 700 "a warm runner" idle
 pass "warm runner registered"
 workflow 1
-wait_for 300 "the first job to pass the gate" passed_jobs 1
+wait_for 900 "the first job to pass the gate" passed_jobs 1
 pass "job built an image, passed the gate, artifact promoted"
 vm 'ls /sys/fs/cgroup/mvos/ | grep -c "^s[0-9]"; cat /sys/fs/cgroup/mvos/s*/memory.max | head -2'
 check "VMs are confined by cgroups" vm 'grep -qv max /sys/fs/cgroup/mvos/s*/memory.max'
@@ -162,13 +175,13 @@ baked() { vm 'grep -c "baking snapshot" /var/log/mvos/controller.log'; }
 before=$(baked)
 vm reboot || true
 sleep 10
-wait_up vm
+wait_up
 wait_for 90 "services after reboot" vm 'rc-service rustfs status && rc-service mvos-controller status'
 pass "services came back on boot"
 check "firewall and service address came back" vm 'nft list set inet mvos allow4 | grep -q 3000 && ip addr show mvos0 | grep -q 10.255.0.1'
-wait_for 240 "a warm runner after reboot" idle
+wait_for 700 "a warm runner after reboot" idle
 workflow 2
-wait_for 300 "the second job to pass the gate" passed_jobs 2
+wait_for 900 "the second job to pass the gate" passed_jobs 2
 pass "job passes after a reboot"
 # Same machine, same software: what was baked before the reboot is still good.
 check "snapshots were reused after the reboot" test "$(baked)" = "$before"
@@ -178,9 +191,11 @@ if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "insta
 check "the controller is running again" vm 'rc-service mvos-controller status'
 check "the configuration was kept" vm 'grep -q ci/app /etc/mvos/mvos.toml'
 check "the image cache is running after the upgrade" vm 'rc-service mvos-registry status'
-wait_for 240 "a warm runner after the upgrade" idle
+wait_for 700 "a warm runner after the upgrade" idle
 workflow 3
-wait_for 300 "the third job to pass the gate" passed_jobs 3
+wait_for 900 "the third job to pass the gate" passed_jobs 3
 pass "job passes after an upgrade"
+check "logs are rotated and the services keep running" vm 'logrotate -f /etc/logrotate.conf &&
+  ls /var/log/mvos/controller.log-* /var/lib/mvos/results.jsonl-* && rc-service crond status && mvos-controller status'
 
 [ $FAILED = 0 ] && echo "VM INSTALL PASSED" || { diag; echo "VM INSTALL FAILED"; exit 1; }

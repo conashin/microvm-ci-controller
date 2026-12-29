@@ -1,0 +1,19 @@
+# The services keep these open and append, so the files are emptied in place.
+/var/log/mvos/*.log {
+	weekly
+	maxsize 50M
+	rotate 4
+	compress
+	copytruncate
+	missingok
+	notifempty
+}
+# One line for each job. The controller opens it anew every time.
+/var/lib/mvos/results.jsonl {
+	monthly
+	maxsize 10M
+	rotate 12
+	compress
+	missingok
+	notifempty
+}

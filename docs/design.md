@@ -68,8 +68,8 @@ Ubuntu 24.04 的 generic kernel（6.8），連同 `linux-modules` 與 `linux-mod
 - 6.8 不在 Firecracker 官方測試的 guest 版本清單內，以 `selftest`（含快照還原、vmgenid、防火牆功能）驗證。
 - **中斷成本**：這顆 kernel 是 1000 Hz（原本的是 250 Hz）。兩層虛擬化下實測可用（Ivy Bridge L1 上運算慢約 5%）；
   三層下 guest CPU 幾乎全耗在中斷上，無法使用。`deploy/guest-bench.sh` 可在主機上量測。
-- 因此 CI-Gate 的 VM 安裝測試（三層）改用 `versions.lock` 的 `vmlinux-test`（6.18）開 guest，只驗證安裝、重開機與升級；
-  出貨的 kernel 由兩層的 selftest 與端對端測試驗證。「出貨 kernel + Alpine 宿主 VM」由安裝後的 `selftest` 確認。
+- 因此 CI-Gate 的 Alpine VM 安裝測試（三層）改用 `versions.lock` 的 `vmlinux-test`（6.18）開 guest，只驗證安裝、重開機與升級；
+  出貨的 kernel 由兩層的 selftest、端對端測試與 LXC 安裝測試驗證。「出貨 kernel + Alpine 宿主 VM」由安裝後的 `selftest` 確認。
 
 ## 映像快取
 
@@ -94,7 +94,8 @@ guest 172.16.0.2 ── tap0 172.16.0.1 [netns mvN] up0 10.200.x.2 ── veth f
 - **cgroup**：容器看到的 cgroup 根其實是一般 cgroup，有行程在內就不能把 cpu、memory 控制器交給子層，VM 上限會設不起來。
   控制器啟動時先把根裡的行程移到 `init` 子層再開啟（`controller/src/cgroup.rs`）。真正的根沒有 `cgroup.type` 檔，所以 VM 上不做任何事。
 - **權限**：PVE 對 Alpine 容器預設收走 `mknod`，要在設定檔放行；AppArmor 維持 PVE 產生的設定檔加 `nesting=1`。
-- **測試**：CI-Gate 用 Ubuntu VM 加 LXC 模擬 PVE（PVE 的 kernel 與 AppArmor 來自 Ubuntu），容器範本是 Proxmox 官方的，設定值照 PVE 的產生規則寫。沒有在真正的 PVE 上測過。
+- **測試**：CI-Gate 在 Docker 容器裡裝 Ubuntu 的 LXC 來模擬 PVE，容器範本是 Proxmox 官方的，設定值照 PVE 的產生規則寫；kernel 是測試機自己的，須開啟 AppArmor。沒有在真正的 PVE 上測過。
+  不再多包一層 VM：GitHub 的機器在三層虛擬化下速度差異可達十倍以上，慢到 BuildKit 內部的期限都會逾時。
 
 ## 狀態查詢
 
@@ -129,5 +130,8 @@ guest 172.16.0.2 ── tap0 172.16.0.1 [netns mvN] up0 10.200.x.2 ── veth f
 ## 產物閘門
 
 job 內寫到 `$MVOS_ARTIFACTS_DIR` 的檔案，在 runner 結束時上傳到該 Repo bucket 的 `staging/<runner 名稱>/`。控制器查到該 runner 的 job `conclusion == success` 才搬到 `artifacts/<runner 名稱>/`。
+
+Job 的憑證可讀整個 bucket，但只能寫 `buildkit/`、`deps/` 和自己的 `staging/<runner 名稱>/`：
+否則同時執行的 job 可以改掉別人待交付的檔案或 `gate/` 判定，憑證在 VM 結束後最長還有 12 小時效期。
 
 Guest 內的 `rc` 只能透過 `RC_HOST_<alias>` 環境變數帶 STS session token（`rc alias set` 不收 query 參數），`mvos-s3` 已處理。

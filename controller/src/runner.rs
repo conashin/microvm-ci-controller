@@ -298,7 +298,7 @@ async fn metadata(shared: &Shared, spec: &RunnerSpec, credential: &Credential) -
     }
     if let Some(store) = &shared.store {
         let bucket = repo.slug();
-        let c = store.credentials(&bucket).await?;
+        let c = store.credentials(&bucket, &spec.name).await?;
         data["s3"] = json!({
             "endpoint": store.cfg.endpoint, "region": store.cfg.region, "bucket": bucket,
             "access_key": c.access_key, "secret_key": c.secret_key, "session_token": c.session_token,

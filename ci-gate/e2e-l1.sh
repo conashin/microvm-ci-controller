@@ -224,6 +224,14 @@ jobs:
           if out=$(mvos-s3 object list cache/@BETABUCKET@/ 2>&1); then echo "$out"; exit 1; fi
           echo "$out"
           grep -qiE 'denied|forbidden|403' <<<"$out" && printf '@%s@\n' other-bucket-denied
+          echo x > f
+          put() { mvos-s3 object copy ./f "cache/{bucket}/$1/f" 2>&1; }
+          put deps/e2e && printf '@%s@\n' deps-writable
+          for p in artifacts/x gate staging/other-runner; do
+            if out=$(put $p); then echo "$p is writable"; exit 1; fi
+            grep -qiE 'denied|forbidden|403' <<<"$out" || { echo "$out"; exit 1; }
+          done
+          printf '@%s@\n' results-write-protected
   second:
     needs: first
     runs-on: mvos
@@ -251,7 +259,7 @@ job_log alpha second > /tmp/second.log || true
 check "alpha's VM is 2 vCPU / 2 GiB / 8 GiB" spec_ok /tmp/first.log 2 2048 8
 for want in REPO_ENV=alpha-only clock-ok 'ok open storage' 'ok open own-builder' 'ok closed other-repos-builder' \
   'ok closed host-service' 'ok closed host-lan-address' 'ok closed gitea-other-port' \
-  'ok open internet' own-bucket-ok other-bucket-denied \
+  'ok open internet' own-bucket-ok other-bucket-denied deps-writable results-write-protected \
   tools-ok docker-build-ok container-net-ok compose-ok; do
   check "job saw: $want" grep -qF "@$want@" /tmp/first.log
 done
