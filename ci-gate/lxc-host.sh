@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs as root on the Ubuntu VM that stands in for a Proxmox VE host: creates and
+# Runs in the Docker container that stands in for a Proxmox VE host: creates and
 # starts an Alpine container the way PVE does for the settings in
 # docs/operations.md. The configuration follows PVE::LXC::update_lxc_config.
 #   lxc-host.sh TEMPLATE.tar.xz MEMORY_MIB < the lxc.* lines of the PVE configuration
@@ -8,12 +8,20 @@ template=$1
 memory=$2
 name=mvos
 dir=/var/lib/lxc/$name
-export DEBIAN_FRONTEND=noninteractive
 
-# Keep standard input for the settings read below.
-apt-get -qq update </dev/null >/dev/null
-apt-get -qq install -y --no-install-recommends lxc lxc-templates dnsmasq-base apparmor xz-utils </dev/null >/dev/null
 [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ] || { echo "AppArmor is off; this would prove little" >&2; exit 1; }
+# What a booted host has and a Docker container lacks: a way to load AppArmor
+# profiles, controllers handed down the cgroup tree, and the bridge.
+mountpoint -q /sys/kernel/security || mount -t securityfs none /sys/kernel/security
+mkdir -p /sys/fs/cgroup/init.scope   # systemd's name, which LXC knows to skip
+for _ in $(seq 20); do
+  while read -r pid; do echo "$pid" > /sys/fs/cgroup/init.scope/cgroup.procs; done < /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+  sed 's/[^ ]*/+&/g' /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && break
+  sleep 0.1
+done
+grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || { echo "cannot hand out cgroup controllers" >&2; exit 1; }
+/usr/libexec/lxc/lxc-net start
+
 mkdir -p "$dir/rootfs"
 tar -xJpf "$template" --numeric-owner -C "$dir/rootfs"
 # What PVE changes in it: no DHCPv6 unless asked for, and only the consoles there are.

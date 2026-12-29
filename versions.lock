@@ -11,9 +11,7 @@ gitea-runner 6.2.1 33bc8cbfa9ae8f509f82c9a998000d041bb6e6d735dc444955739321957e2
 registry 3.1.5 7f3a513972b879e16d3dda6f95699b71504c953f27516894c76c025472c1808b https://github.com/distribution/distribution/releases/download/v3.1.5/registry_3.1.5_linux_amd64.tar.gz
 alpine-cloud 3.24.1 6e2e6fe0572b6632527f268d3659e8fccebda4e1ee470fafe2c4d7b85b6a4df6 https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2
 alpine-cloud-next 3.25.1 d4b629ff291d20b96d4d8a2bd136bdd355faee3e48fe4352926f68c2a8503c58 https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.1-x86_64-cloudinit-r0.qcow2
-# CI-Gate only: the container install test. An Ubuntu VM with LXC stands in for
-# Proxmox VE, whose kernel and AppArmor come from Ubuntu; the template is Proxmox's.
-lxc-host 26.04-20261212 3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0 https://cloud-images.ubuntu.com/releases/26.04/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img
+# CI-Gate only: Proxmox's own template, for the container install test.
 lxc-template 3.24-20261105 159becb595d518c2defabfb4e57d2bdbab792faea539a40a6c5f6c057f900df9 https://download.proxmox.com/images/system/alpine-3.24-default_20261105_amd64.tar.xz
 # CI-Gate only, never shipped: the VM install test runs one virtualisation level
 # deeper than a real host, where the 1000 Hz Ubuntu kernel cannot keep up.

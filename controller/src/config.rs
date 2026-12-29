@@ -317,7 +317,7 @@ impl Config {
         if let Some(b) = &self.builder {
             ensure!((1..=32).contains(&b.vcpus), "builder.vcpus must be 1..=32");
             ensure!(b.memory_mib >= 1024, "builder.memory_mib must be at least 1024");
-            ensure!(self.storage.is_some() || b.cache_disk_gib >= 1, "builder.cache_disk_gib must be >= 1");
+            ensure!(b.cache_disk_gib >= 1, "builder.cache_disk_gib must be >= 1");
         }
         ensure!(
             warm_mem + builder_mem <= g.memory_budget_mib,
@@ -366,6 +366,17 @@ mod tests {
             ("label = \"mvos\"", "label = \"a b\""),
         ] {
             assert!(Config::parse(&BASE.replace(from, to)).is_err(), "{to} accepted");
+        }
+    }
+
+    #[test]
+    fn the_builder_needs_a_cache_disk_with_and_without_storage() {
+        let storage = "[storage]\nendpoint = \"http://10.255.0.1:9000\"\nsts_access_key_file = \"/a\"\nsts_secret_key_file = \"/b\"\n";
+        for extra in ["", storage] {
+            let with =
+                |gib: u32| format!("{BASE}\n{extra}[builder]\nvcpus = 2\nmemory_mib = 2048\ncache_disk_gib = {gib}\n");
+            Config::parse(&with(1)).unwrap();
+            assert!(Config::parse(&with(0)).is_err());
         }
     }
 

@@ -31,7 +31,7 @@ else
   done
 fi
 
-apk add -q nftables iproute2 e2fsprogs coreutils conntrack-tools util-linux curl jq openssl
+apk add -q nftables iproute2 e2fsprogs coreutils conntrack-tools util-linux curl jq openssl logrotate
 
 # Upgrading: running VMs use the files about to be replaced.
 running=
@@ -96,18 +96,21 @@ install -d -o mvos-registry -g mvos-registry -m 0750 /var/lib/mvos-registry
 install -d /etc/mvos-registry
 [ -f /etc/mvos-registry/config.yml ] || install -m 0640 -g mvos-registry "$bundle"/l1/registry.yml /etc/mvos-registry/config.yml
 
+install -m 0644 "$bundle"/l1/logrotate /etc/logrotate.d/mvos
 install -m 0755 "$bundle"/l1/openrc/rustfs "$bundle"/l1/openrc/mvos-controller "$bundle"/l1/openrc/mvos-registry /etc/init.d/
 rc-update -q add sysctl boot       # container templates leave it out
 rc-update -q add cgroups boot
 rc-update -q add nftables boot
 rc-update -q add rustfs default
 rc-update -q add mvos-registry default
+rc-update -q add crond default     # runs logrotate
 # In a container OpenRC cannot hand out controllers and says so once for each;
 # mvos-controller sees to that itself.
 rc-service -q cgroups start 2>&1 | grep -v 'Resource busy' || true
 rc-service -q nftables restart
 rc-service -q rustfs restart
 rc-service -q mvos-registry restart
+rc-service -q crond start
 (set -a; . /etc/mvos/rustfs.env; set +a; "$bundle"/l1/setup-storage.sh)
 
 [ -f /etc/mvos/mvos.toml ] || install -m 0600 "$bundle"/l1/mvos.toml.example /etc/mvos/mvos.toml

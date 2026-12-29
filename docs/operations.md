@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.1.8.tar.gz /root/mvos-0.1.8.tar.gz
+pct push 101 mvos-0.1.9.tar.gz /root/mvos-0.1.9.tar.gz
 pct enter 101                     # 接著照第 2 節安裝
 ```
 
@@ -53,7 +53,7 @@ pct enter 101                     # 接著照第 2 節安裝
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.1.8.tar.gz && cd mvos-0.1.8
+tar -xzf mvos-0.1.9.tar.gz && cd mvos-0.1.9
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -120,7 +120,7 @@ jobs:
 | `$MVOS_ARTIFACTS_DIR` | 放這裡的檔案，job 成功後才進 bucket 的 `artifacts/<runner>/` |
 | `buildctl` | 自動連到本 Repo 的 Builder MicroVM |
 | `mvos-cache-opts <名稱>` | S3 layer cache 參數 |
-| `mvos-s3 object copy 檔案 "cache/{bucket}/deps/…"` | 語言套件快取 |
+| `mvos-s3 object copy ./檔案 "cache/{bucket}/deps/…"` | 語言套件快取。本機路徑要以 `./` 或 `/` 開頭；job 只能寫 `deps/`，其他路徑會被拒絕 |
 
 Guest 是 Ubuntu 24.04，內建 Docker（含 Buildx、Compose）、Node.js 26、gh、git-lfs、cmake 與 C/C++ 工具鏈、Python 3。
 `container:`、`services:`、Docker 型 action 可用。Docker 的映像與快取隨 VM 丟棄，每個 job 重新下載；
@@ -132,6 +132,7 @@ Guest 是 Ubuntu 24.04，內建 Docker（含 Buildx、Compose）、Node.js 26、
 - `mvos-controller status`：控制器狀態、各 pool 的 runner 與排隊數、平台連線錯誤、最近 5 個結果。
   控制器沒在跑或卡住時，結束碼不是 0，可直接給監控用。同樣的資料在 `/var/lib/mvos/status.json`。
 - `/var/lib/mvos/results.jsonl`：每個 job 的閘門結果（`passed`、`conclusion`、`timed_out`）。
+- `/var/log/mvos/*.log` 每週、`results.jsonl` 每月由 logrotate 輪替（`/etc/logrotate.d/mvos`；太大時提早，每天檢查一次）。
 - `/var/lib/mvos/logs/s<slot>.log`：各 slot 最近一台 VM 的序列埠輸出。
 - **Runner 一啟動就退出**：`/var/log/mvos/controller.log` 會印出 `the runner quit without running a job` 和它最後的輸出；
   該 pool 會逐步退避重試。留下的 offline 註冊由控制器自動刪除。

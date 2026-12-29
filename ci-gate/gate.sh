@@ -65,6 +65,11 @@ reject() {
   echo "the bundle failed on a real host; kept as $bundle.rejected" >&2
   exit 1
 }
+lock() { awk -v n="$1" '$1 == n {k = split($4, p, "/"); print p[k]}' versions.lock; }
+step "tier 3: install the bundle in a privileged Alpine container, as on Proxmox VE, run jobs, reboot"
+if ! LXC="$PWD/.cache/dl/$(lock lxc-template)" ./ci-gate/vm-install.sh "$bundle"; then
+  reject
+fi
 # Both Alpine releases an operator is likely to create the VM from.
 for image in $(awk '/^alpine-cloud/{n = split($4, p, "/"); print p[n]}' versions.lock); do
   step "tier 3: install the bundle on a fresh VM ($image), run jobs, reboot"
@@ -72,10 +77,5 @@ for image in $(awk '/^alpine-cloud/{n = split($4, p, "/"); print p[n]}' versions
     reject
   fi
 done
-lock() { awk -v n="$1" '$1 == n {k = split($4, p, "/"); print p[k]}' versions.lock; }
-step "tier 3: the same in a privileged Alpine container, as on Proxmox VE"
-if ! IMAGE="$PWD/.cache/dl/$(lock lxc-host)" LXC="$PWD/.cache/dl/$(lock lxc-template)" ./ci-gate/vm-install.sh "$bundle"; then
-  reject
-fi
 echo
 echo "all gates passed: $bundle"

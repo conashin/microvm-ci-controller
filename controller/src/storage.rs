@@ -61,8 +61,11 @@ fn sign_post(
     ]
 }
 
-fn session_policy(bucket: &str) -> String {
-    let all = format!("arn:aws:s3:::{bucket}/*");
+/// What the job on `runner` may do: read its repository's bucket, write the caches
+/// and its own staged files. Verified artifacts, verdicts and what other jobs have
+/// staged are not on the list, so a job cannot slip files into another's result.
+fn session_policy(bucket: &str, runner: &str) -> String {
+    let arn = |path: &str| format!("arn:aws:s3:::{bucket}/{path}");
     json!({
         "Version": "2012-10-17",
         "Statement": [
@@ -70,13 +73,12 @@ fn session_policy(bucket: &str) -> String {
              "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
              "Resource": [format!("arn:aws:s3:::{bucket}")]},
             {"Effect": "Allow",
-             "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject",
+             "Action": ["s3:GetObject"],
+             "Resource": [arn("*")]},
+            {"Effect": "Allow",
+             "Action": ["s3:PutObject", "s3:DeleteObject",
                         "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
-             "Resource": [all]},
-            // Verified artifacts are written by the controller only.
-            {"Effect": "Deny",
-             "Action": ["s3:PutObject", "s3:DeleteObject"],
-             "Resource": [format!("arn:aws:s3:::{bucket}/artifacts/*")]},
+             "Resource": [arn("buildkit/*"), arn("deps/*"), arn(&format!("staging/{runner}/*"))]},
         ]
     })
     .to_string()
@@ -115,13 +117,13 @@ impl Store {
         Ok(())
     }
 
-    /// Temporary credentials that can only reach `bucket`.
-    pub async fn credentials(&self, bucket: &str) -> Result<Credentials> {
+    /// Temporary credentials for the job on `runner`, limited to `bucket`.
+    pub async fn credentials(&self, bucket: &str, runner: &str) -> Result<Credentials> {
         let endpoint = self.cfg.endpoint.trim_end_matches('/');
         let host = endpoint.split("://").nth(1).context("storage.endpoint needs a scheme")?;
         let body = format!(
             "Action=AssumeRole&Version=2011-06-15&DurationSeconds={STS_SECONDS}&Policy={}",
-            form_encode(&session_policy(bucket))
+            form_encode(&session_policy(bucket, runner))
         );
         let mut request =
             self.http.post(format!("{endpoint}/")).header("content-type", "application/x-www-form-urlencoded");
@@ -147,8 +149,7 @@ impl Store {
     pub async fn settle_artifacts(&self, bucket: &str, runner: &str, passed: bool) -> Result<bool> {
         let base = format!("{}/{bucket}", self.cfg.rc_alias);
         let staging = format!("{base}/staging/{runner}/");
-        let listing = run("rc", &["object", "list", "--recursive", &staging]).await.unwrap_or_default();
-        if !listing.contains(|c: char| c.is_ascii_alphanumeric()) {
+        if !has_objects(&run("rc", &["object", "list", "--json", "--recursive", &staging]).await?)? {
             return Ok(false);
         }
         let mut promoted = false;
@@ -166,6 +167,12 @@ impl Store {
         crate::sys::run_stdin("rc", &["pipe", &target], &verdict.to_string()).await?;
         Ok(())
     }
+}
+
+fn has_objects(listing: &str) -> Result<bool> {
+    let listing: serde_json::Value = serde_json::from_str(listing).context("reading the list of staged files")?;
+    let items = listing["items"].as_array().context("the list of staged files has no items")?;
+    Ok(!items.is_empty())
 }
 
 fn form_encode(s: &str) -> String {
@@ -189,9 +196,27 @@ mod tests {
     }
 
     #[test]
-    fn policy_is_scoped_to_one_bucket() {
-        let p = session_policy("repo-a");
-        assert!(p.contains("arn:aws:s3:::repo-a/*") && !p.contains("arn:aws:s3:::*"));
+    fn a_job_writes_only_caches_and_its_own_staged_files() {
+        let policy: serde_json::Value = serde_json::from_str(&session_policy("repo-a", "r1")).unwrap();
+        let mut writable = Vec::new();
+        for s in policy["Statement"].as_array().unwrap() {
+            let resources = s["Resource"].as_array().unwrap();
+            assert!(resources.iter().all(|r| {
+                let r = r.as_str().unwrap();
+                r == "arn:aws:s3:::repo-a" || r.starts_with("arn:aws:s3:::repo-a/")
+            }));
+            if s["Action"].as_array().unwrap().iter().any(|a| a == "s3:PutObject" || a == "s3:DeleteObject") {
+                writable.extend(resources.iter().map(|r| r.as_str().unwrap().split_once('/').unwrap().1));
+            }
+        }
+        assert_eq!(writable, ["buildkit/*", "deps/*", "staging/r1/*"]);
+    }
+
+    #[test]
+    fn an_unreadable_listing_is_not_an_empty_one() {
+        assert!(!has_objects(r#"{"items": [], "truncated": false}"#).unwrap());
+        assert!(has_objects(r#"{"items": [{"key": "staging/r1/out.txt"}]}"#).unwrap());
+        assert!(has_objects("").is_err() && has_objects("{}").is_err());
     }
 
     #[test]
