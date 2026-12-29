@@ -296,8 +296,12 @@ check "no staged files left behind" sh -c '! grep -q "staging/" /tmp/objects'
 check "verdicts: 2 passed, 1 failed" test "$(jq -s '[.[] | select(.repo=="ci/alpha")] | [(map(select(.passed)) | length), (map(select(.passed | not)) | length)]' -c /var/lib/mvos/results.jsonl)" = "[2,1]"
 
 echo "== nested virtualisation: a job boots Linux in a VM of its own"
+# Only for its own push: run again by a later one, it would count as a second
+# runner of this repository there.
 cat > /tmp/kvm.yml <<'EOF'
-on: [push]
+on:
+  push:
+    paths: [.gitea/workflows/kvm.yml]
 jobs:
   vm:
     runs-on: beta-kvm
