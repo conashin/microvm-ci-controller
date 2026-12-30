@@ -1,5 +1,5 @@
 #!/bin/sh
-# Produce dist/mvos-<version>.tar.gz. Called by ci-gate/gate.sh after all tiers pass.
+# Produce dist/mvos-<version>.tar.gz. Called by ci-gate/gate.sh.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' controller/Cargo.toml | head -1)

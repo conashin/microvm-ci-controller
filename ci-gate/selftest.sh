@@ -2,7 +2,7 @@
 # Tier 2: `mvos-controller selftest` (bake + repeated restore) in a container.
 set -eu
 cd "$(dirname "$0")/.."
-./deploy/stage.sh .cache/stage
+./ci-gate/stage.sh
 docker build -q -t mvos-e2e-l1 -f ci-gate/l1.Dockerfile ci-gate >/dev/null
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT

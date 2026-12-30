@@ -39,7 +39,12 @@ docker exec -u git $gitea gitea admin user create --username ci --password "e2e-
   --email ci@example.invalid --admin --must-change-password=false >/dev/null
 token=$(docker exec -u git $gitea gitea admin user generate-access-token --username ci --scopes all --raw)
 
-./deploy/fetch.sh
+if [ -n "${LXC:-}" ]; then
+  ./deploy/fetch.sh lxc-template
+else
+  # shellcheck disable=SC2046 # one name each
+  ./deploy/fetch.sh vmlinux-test $(awk '/^alpine-cloud/{print $1}' versions.lock)
+fi
 kernel=$PWD/.cache/dl/$(awk '$1 == "vmlinux-test" {n = split($4, p, "/"); print p[n]}' versions.lock)
 
 if [ -n "${LXC:-}" ]; then
