@@ -98,7 +98,8 @@ if [ -z "$lxc" ]; then
 fi
 check "preflight passes" vm 'cd /root/mvos-* && ./preflight-l1.sh'
 vm 'cd /root/mvos-* && ./preflight-l1.sh' || true
-if vm 'cd /root/mvos-* && ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "install.sh"; else fail "install.sh"; exit 1; fi
+# With the PATH of `pct enter`, which leaves out /usr/local.
+if vm 'cd /root/mvos-* && PATH=/sbin:/bin:/usr/sbin:/usr/bin ADMIN_CIDR='$admin' ./l1/install.sh'; then pass "install.sh"; else fail "install.sh"; exit 1; fi
 # preflight had already loaded the module, with nested KVM on.
 [ -n "$lxc" ] || check "nested KVM is off by default" vm 'grep -q "[N0]" /sys/module/kvm_*/parameters/nested'
 if vm 'mvos-controller selftest'; then

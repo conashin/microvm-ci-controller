@@ -64,6 +64,6 @@ esac
 info "Alpine $(cat /etc/alpine-release 2>/dev/null || echo unknown)"
 info "clocksource $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
 info "memory $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MiB, $(nproc) CPUs"
-df -h /var/lib 2>/dev/null | tail -1 | awk '{print "  info  free space under /var/lib: "$4}'
+df -hP /var/lib 2>/dev/null | tail -1 | awk '{print "  info  free space under /var/lib: "$4}'
 [ $fail = 0 ] && echo "this $where looks ready" || echo "fix the FAIL lines first"
 exit $fail

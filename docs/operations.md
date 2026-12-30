@@ -42,8 +42,9 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.2.0.tar.gz /root/mvos-0.2.0.tar.gz
-pct enter 101                     # 接著照第 2 節安裝
+pct push 101 mvos-0.2.1.tar.gz /root/mvos-0.2.1.tar.gz
+pct enter 101
+. /etc/profile                    # 在容器裡執行：pct enter 的 PATH 少了 /usr/local/bin；接著照第 2 節安裝
 ```
 
 - `nesting=1` 是 jailer 切換 root（`pivot_root`）與建立網路 namespace 所需；AppArmor 仍然開著，不要改成 `unconfined`。
@@ -53,7 +54,7 @@ pct enter 101                     # 接著照第 2 節安裝
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.2.0.tar.gz && cd mvos-0.2.0
+tar -xzf mvos-0.2.1.tar.gz && cd mvos-0.2.1
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```

@@ -6,6 +6,8 @@
 # NESTED=1 (VM only) lets pools with nested_virtualization run VMs in their jobs;
 # NESTED=0 turns it off again. An upgrade keeps the setting.
 set -eu
+# The shell of `pct enter` leaves out /usr/local.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 bundle=$(cd "$(dirname "$0")/.." && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 [ -f /etc/alpine-release ] || { echo "this installer is for Alpine Linux" >&2; exit 1; }
@@ -144,4 +146,5 @@ Installed. Next:
   2. mvos-controller selftest        # proves snapshot restore works on this CPU
   3. rc-update add mvos-controller default && rc-service mvos-controller start
   4. mvos-controller status          # details: /var/log/mvos/controller.log
+If the shell does not find mvos-controller, run `. /etc/profile` first.
 EOF
