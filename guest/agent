@@ -94,6 +94,15 @@ builder() {
   umount /cache
 }
 
+# Only pools with nested_virtualization see the CPU feature. The module is loaded
+# here and not before the snapshot, which would not hold what KVM keeps in the CPU.
+use_kvm() {
+  local module=kvm_intel
+  grep -qwE 'vmx|svm' /proc/cpuinfo || return 0
+  grep -qw svm /proc/cpuinfo && module=kvm_amd
+  modprobe "$module" && chmod 0666 /dev/kvm || echo "cannot load $module: jobs have no /dev/kvm"
+}
+
 job() {
   local name provider code=1 home=/home/runner
   name=$(field .name); provider=$(field .provider)
@@ -113,6 +122,7 @@ job() {
   fi
 
   [ -z "$(field .mirror)" ] || use_mirror "$(field .mirror)"
+  use_kvm
   # Where the setup-* actions install their toolchains.
   export AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
   local run=(sudo -E -H -u runner --)
@@ -180,6 +190,17 @@ selftest() {
   # Without this, VMs restored from one snapshot would share random numbers.
   compgen -G '/sys/bus/*/drivers/vmgenid/*:*' >/dev/null \
     || { echo "the vmgenid driver has no device"; code=16; }
+  # Pools get the CPU's virtualisation extensions only if they ask for them.
+  if [ "$(field .nested)" = true ]; then
+    use_kvm
+    if out=$(sudo -H -u runner -- /usr/local/lib/mvos/kvm-check 2>&1); then
+      echo "note: nested virtualisation ok after $(since)s"
+    else
+      echo "nested virtualisation does not work: $out"; code=18
+    fi
+  elif grep -qwE 'vmx|svm' /proc/cpuinfo; then
+    echo "the guest can see virtualisation extensions it should not"; code=19
+  fi
   # Firewall features jobs expect from a distribution kernel. They load as
   # modules on demand, which also proves the modules match the kernel.
   if [ "$(field .docker)" = true ] && [ ! -d "/lib/modules/$(uname -r)" ]; then

@@ -20,6 +20,7 @@
 | `max` | 此 pool 最多同時存在的 runner 數（含忙碌中） |
 | `vcpus` / `memory_mib` / `disk_gib` | 每台 MicroVM 規格 |
 | `job_timeout_minutes` | 超過就強制銷毀 |
+| `nested_virtualization` | job 可用 `/dev/kvm`（預設關，見「巢狀虛擬化」） |
 
 全域另有 `max_runners` 與 `memory_budget_mib`。資源不足時，**排隊中的 job 優先於暖機保留量**：其他 pool 的閒置 runner 會被回收讓位。
 
@@ -96,6 +97,17 @@ guest 172.16.0.2 ── tap0 172.16.0.1 [netns mvN] up0 10.200.x.2 ── veth f
 - **權限**：PVE 對 Alpine 容器預設收走 `mknod`，要在設定檔放行；AppArmor 維持 PVE 產生的設定檔加 `nesting=1`。
 - **測試**：CI-Gate 在 Docker 容器裡裝 Ubuntu 的 LXC 來模擬 PVE，容器範本是 Proxmox 官方的，設定值照 PVE 的產生規則寫；kernel 是測試機自己的，須開啟 AppArmor。沒有在真正的 PVE 上測過。
   不再多包一層 VM：GitHub 的機器在三層虛擬化下速度差異可達十倍以上，慢到 BuildKit 內部的期限都會逾時。
+
+## 巢狀虛擬化
+
+Firecracker 不會自行隱藏 CPU 的虛擬化功能：宿主的 KVM 開著 `nested`，guest 就拿得到。0.1.9 以前在 LXC 上（PVE 預設開），每個 job 都能開 VM。
+0.2.0 起由每個 pool 決定：
+
+- **預設遮掉**：冷開機時以 `/cpu-config` 清除 CPUID 的 VMX（leaf `0x1` ECX bit 5）與 SVM（leaf `0x80000001` ECX bit 2），Builder 也一樣。
+  這不只是藏起來：KVM 依 guest 的 CPUID 決定是否接受 VMXON / EFER.SVME。CPUID 存在快照裡，所以是否開啟屬於快照規格（`Flavor`）的一部分。
+- **開啟時**：agent 在還原**之後**才載入 `kvm_intel` / `kvm_amd`。Firecracker 的快照不含 KVM 的巢狀狀態與 VMX MSR，bake 時載入的話，還原後可能不一致。
+- **宿主檢查**：有 pool 要用而宿主的 `nested` 沒開，控制器（與 `check-config`、`selftest`）直接報錯，不讓 job 到執行時才發現。
+- **驗證**：`selftest` 與 CI-Gate 在 guest 裡以 `guest/kvm-check` 開一台最小的 VM；端對端測試另外在 job 的 Docker 容器裡用 QEMU 開 Linux，並確認一般 pool 載入不了 KVM。
 
 ## 狀態查詢
 

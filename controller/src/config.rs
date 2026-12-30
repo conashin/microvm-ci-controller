@@ -233,6 +233,9 @@ pub struct Pool {
     pub max: u32,
     #[serde(default = "default_job_timeout")]
     pub job_timeout_minutes: u64,
+    /// Let jobs of this pool run VMs of their own (`/dev/kvm`).
+    #[serde(default)]
+    pub nested_virtualization: bool,
 }
 
 fn default_job_timeout() -> u64 {
@@ -353,6 +356,7 @@ mod tests {
         let c = Config::parse(BASE).unwrap();
         assert_eq!(c.global.restore, RestoreMode::Snapshot);
         assert_eq!(c.repos[0].pools[0].job_timeout_minutes, 60);
+        assert!(!c.repos[0].pools[0].nested_virtualization);
     }
 
     #[test]

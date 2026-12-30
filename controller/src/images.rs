@@ -11,16 +11,17 @@ use crate::sys::run;
 use crate::vm::{self, Disks, GuestEvent, Size, Vm, path_str};
 
 /// Everything that must match for a snapshot to be reusable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Flavor {
     pub vcpus: u8,
     pub memory_mib: u32,
     pub disk_gib: u32,
+    pub nested: bool,
 }
 
 impl Flavor {
     pub fn size(&self) -> Size {
-        Size { vcpus: self.vcpus, memory_mib: self.memory_mib }
+        Size { vcpus: self.vcpus, memory_mib: self.memory_mib, nested: self.nested }
     }
 }
 

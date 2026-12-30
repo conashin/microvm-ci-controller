@@ -59,6 +59,9 @@ env = { DEPLOY_ENV = "ci" }
   disk_gib = 10
   min_idle = 0                  # start only when a job is queued
   max = 2
+  # Jobs get /dev/kvm, for emulators and VM tests. Weakens isolation, and the host
+  # needs nested KVM: read "巢狀虛擬化" in README.md first.
+  # nested_virtualization = true
 
 # [[repo]]
 # name = "team/project"

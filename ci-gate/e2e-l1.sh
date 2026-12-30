@@ -95,6 +95,13 @@ token_file = "/etc/mvos/gitea-token"
   disk_gib = 4
   max = 1
   job_timeout_minutes = 1
+  [[repo.pool]]
+  label = "beta-kvm"
+  vcpus = 1
+  memory_mib = 1024
+  disk_gib = 4
+  max = 1
+  nested_virtualization = true
 EOF
 
 t0=$(date +%s)
@@ -117,7 +124,7 @@ wait_for() { # seconds, description, command...
 runners() { api "/repos/ci/$1/actions/runners" | jq -r "[.runners[]? | select(.status != \"offline\")] | length"; }
 
 echo "== warm pool"
-wait_for 180 "a warm alpha runner" sh -c "curl -sf -H 'Authorization: token $GITEA_TOKEN' $GITEA_URL/api/v1/repos/ci/alpha/actions/runners | jq -e '[.runners[]? | select(.status != \"offline\")] | length == 1'"
+wait_for 300 "a warm alpha runner" sh -c "curl -sf -H 'Authorization: token $GITEA_TOKEN' $GITEA_URL/api/v1/repos/ci/alpha/actions/runners | jq -e '[.runners[]? | select(.status != \"offline\")] | length == 1'"
 pass "alpha has its warm runner after $(($(date +%s) - t0))s (includes baking snapshots)"
 check "beta has no warm runner (min_idle = 0)" test "$(runners beta)" = 0
 ls /var/lib/mvos/snapshots
@@ -155,6 +162,8 @@ jobs:
           buildctl build --frontend dockerfile.v0 --local context=c --local dockerfile=c --progress=plain $(mvos-cache-opts demo)
       - run: printf '@REPO_ENV=%s@\n' "${REPO_ENV:-unset}"
       - run: |
+          ! grep -qwE 'vmx|svm' /proc/cpuinfo && ! sudo modprobe kvm_intel && ! sudo modprobe kvm_amd && test ! -e /dev/kvm && printf '@%s@\n' no-kvm
+      - run: |
           mkdir m && printf 'FROM alpine:3.22\nRUN --mount=type=tmpfs,target=/t dd if=/dev/zero of=/t/fill bs=1M count=768\n' > m/Dockerfile
           buildctl build --frontend dockerfile.v0 --local context=m --local dockerfile=m
 EOF
@@ -164,6 +173,7 @@ check "beta build succeeded" test "$(conclusion beta build)" = success
 job_log beta build > /tmp/beta.log || true
 check "image was built by the builder VM" grep -q 'built-inside-42' /tmp/beta.log
 check "beta's VM is 1 vCPU / 1 GiB / 4 GiB" spec_ok /tmp/beta.log 1 1024 4
+check "a pool gets no virtualisation it did not ask for" grep -q '@no-kvm@' /tmp/beta.log
 check "beta does not see alpha's environment" grep -q '@REPO_ENV=unset@' /tmp/beta.log
 
 echo "== builder hands freed memory back to the host"
@@ -284,6 +294,30 @@ check "passing job's artifact was promoted" grep -q 'artifacts/mvos-.*/out.txt' 
 check "failing job's artifact was not promoted" sh -c '! grep -q "artifacts/.*bad.txt" /tmp/objects'
 check "no staged files left behind" sh -c '! grep -q "staging/" /tmp/objects'
 check "verdicts: 2 passed, 1 failed" test "$(jq -s '[.[] | select(.repo=="ci/alpha")] | [(map(select(.passed)) | length), (map(select(.passed | not)) | length)]' -c /var/lib/mvos/results.jsonl)" = "[2,1]"
+
+echo "== nested virtualisation: a job boots Linux in a VM of its own"
+# Only for its own push: run again by a later one, it would count as a second
+# runner of this repository there.
+cat > /tmp/kvm.yml <<'EOF'
+on:
+  push:
+    paths: [.gitea/workflows/kvm.yml]
+jobs:
+  vm:
+    runs-on: beta-kvm
+    steps:
+      - run: /usr/local/lib/mvos/kvm-check
+      - run: |
+          printf 'FROM alpine:3.24\nRUN apk add --no-cache qemu-system-x86_64 linux-virt\n' | docker build -q -t qemu -
+          docker run --rm --device /dev/kvm qemu timeout 240 qemu-system-x86_64 -accel kvm -cpu host -m 256 -nographic -no-reboot \
+            -kernel /boot/vmlinuz-virt -append 'console=ttyS0 panic=-1' < /dev/null | tee boot.log
+          grep -q 'Hypervisor detected: KVM' boot.log && grep -q 'Unable to mount root fs' boot.log && printf '@%s@\n' linux-booted
+EOF
+push beta .gitea/workflows/kvm.yml /tmp/kvm.yml
+wait_for 600 "the job with a VM" done_job beta vm
+job_log beta vm > /tmp/kvm.log || true
+if [ "$(conclusion beta vm)" = success ] && grep -q '@linux-booted@' /tmp/kvm.log; then pass "Linux booted in a VM inside the job"
+else fail "Linux booted in a VM inside the job"; tail -40 /tmp/kvm.log; fi
 
 echo "== max runners"
 cat > /tmp/two.yml <<'EOF'

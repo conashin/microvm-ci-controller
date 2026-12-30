@@ -12,3 +12,4 @@ docker run --rm --privileged --device /dev/kvm \
 cat "$log"
 [ $status = 0 ] || exit $status
 grep -q 'note: firewall features ok' "$log" || { echo "  FAIL the shipped kernel's firewall features were not checked"; exit 1; }
+grep -q 'note: nested virtualisation ok' "$log" || { echo "  FAIL no VM ran inside a guest"; exit 1; }

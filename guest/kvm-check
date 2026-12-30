@@ -1,0 +1,47 @@
+#!/usr/bin/python3
+# Runs a tiny program in a VM through /dev/kvm, to prove nested virtualisation
+# works here and not only that the CPU claims it.
+import ctypes
+import fcntl
+import mmap
+import struct
+import sys
+
+CREATE_VM, VCPU_MMAP_SIZE, CREATE_VCPU, SET_TSS_ADDR, RUN = 0xAE01, 0xAE04, 0xAE41, 0xAE47, 0xAE80
+SET_MEMORY, SET_REGS, GET_SREGS, SET_SREGS = 0x4020AE46, 0x4090AE82, 0x8138AE83, 0x4138AE84
+EXIT_IO, EXIT_HLT = 2, 5
+
+# mov al, 40; add al, 2; out 0x10, al; hlt
+CODE = bytes([0xB0, 40, 0x04, 2, 0xE6, 0x10, 0xF4])
+ADDRESS = 0x1000
+
+kvm = open("/dev/kvm", "r+b", buffering=0)
+vm = fcntl.ioctl(kvm, CREATE_VM, 0)
+fcntl.ioctl(vm, SET_TSS_ADDR, 0x7FFFD000)  # any unused address below 4 GiB
+memory = mmap.mmap(-1, 4096)
+memory.write(CODE)
+host = ctypes.addressof(ctypes.c_char.from_buffer(memory))
+fcntl.ioctl(vm, SET_MEMORY, struct.pack("IIQQQ", 0, 0, ADDRESS, 4096, host))
+
+vcpu = fcntl.ioctl(vm, CREATE_VCPU, 0)
+run = mmap.mmap(vcpu, fcntl.ioctl(kvm, VCPU_MMAP_SIZE, 0))
+sregs = bytearray(312)
+fcntl.ioctl(vcpu, GET_SREGS, sregs)
+struct.pack_into("Q", sregs, 0, 0)  # cs.base
+struct.pack_into("H", sregs, 12, 0)  # cs.selector
+fcntl.ioctl(vcpu, SET_SREGS, sregs)
+fcntl.ioctl(vcpu, SET_REGS, struct.pack("18Q", *[0] * 16, ADDRESS, 2))  # rip, rflags
+
+answer = None
+while True:
+    fcntl.ioctl(vcpu, RUN, 0)
+    reason = struct.unpack_from("I", run, 8)[0]
+    if reason == EXIT_IO:
+        answer = run[struct.unpack_from("Q", run, 40)[0]]
+    elif reason == EXIT_HLT:
+        break
+    else:
+        sys.exit(f"the VM stopped with exit reason {reason}")
+if answer != 42:
+    sys.exit(f"the VM answered {answer}, not 42")
+print("a VM ran inside this VM")

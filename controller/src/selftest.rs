@@ -13,10 +13,21 @@ use crate::sys::unix_now;
 use crate::vm::{Disks, GuestEvent, Vm};
 
 const ROUNDS: usize = 5;
+const NESTED_ROUNDS: usize = 2;
 
 pub async fn run(shared: &Shared) -> Result<()> {
+    let flavor = Flavor { vcpus: 1, memory_mib: 1024, disk_gib: 2, nested: false };
+    rounds(shared, flavor, ROUNDS).await?;
+    if shared.cfg.repos.iter().flat_map(|r| &r.pools).any(|p| p.nested_virtualization) {
+        println!("again, with nested virtualisation:");
+        rounds(shared, Flavor { nested: true, ..flavor }, NESTED_ROUNDS).await?;
+    }
+    println!("selftest passed");
+    Ok(())
+}
+
+async fn rounds(shared: &Shared, flavor: Flavor, rounds: usize) -> Result<()> {
     let g = &shared.cfg.global;
-    let flavor = Flavor { vcpus: 1, memory_mib: 1024, disk_gib: 2 };
     let slot = shared.bake_slot();
     let cold = g.restore == RestoreMode::Cold;
     if !cold {
@@ -24,7 +35,7 @@ pub async fn run(shared: &Shared) -> Result<()> {
         shared.images.bake(flavor, slot).await?;
         println!("bake: {:.1}s (skipped if already baked)", started.elapsed().as_secs_f32());
     }
-    for round in 1..=ROUNDS {
+    for round in 1..=rounds {
         let dir = shared.images.snapshot_dir(flavor);
         let (scratch, mem, state) = if cold {
             (shared.images.blank_disk(flavor.disk_gib).await?, Default::default(), Default::default())
@@ -46,7 +57,7 @@ pub async fn run(shared: &Shared) -> Result<()> {
             // Docker is a property of the image, so one round is enough to check it.
             vm.put_metadata(&json!({
                 "v": 1, "now": unix_now(), "role": "selftest", "name": "selftest", "dns": g.dns,
-                "docker": round == 1,
+                "docker": round == 1 && !flavor.nested, "nested": flavor.nested,
             }))
             .await?;
             // Only a guard against hangs: a heavily nested host is ten times slower.
@@ -82,11 +93,10 @@ pub async fn run(shared: &Shared) -> Result<()> {
         ensure!(hook, "round {round}: the job-started hook never reached the host");
         let total = started.elapsed().as_millis();
         println!(
-            "round {round}/{ROUNDS}: {} {ready_ms}ms, guest checks {}ms",
+            "round {round}/{rounds}: {} {ready_ms}ms, guest checks {}ms",
             if cold { "cold boot" } else { "restore" },
             total - ready_ms
         );
     }
-    println!("selftest passed");
     Ok(())
 }

@@ -34,7 +34,7 @@ if [ -f "$ct" ]; then
   has '^lxc\.cap\.drop: *$' && ok "capabilities reset" || bad "add the two lxc.cap.drop lines of README.md to $ct"
   [ -c /dev/kvm ] && [ -c /dev/net/tun ] || bad "/dev/kvm or /dev/net/tun is missing on this host"
   case $(param nested) in
-    Y | 1) info "kvm_intel nested is on, so jobs may start VMs on this host's kernel; turn it off if no VM needs it" ;;
+    Y | 1) info "kvm_intel nested is on; jobs see it only in pools with nested_virtualization = true" ;;
   esac
 elif [ -n "${1:-}" ]; then
   echo "== VM $1"

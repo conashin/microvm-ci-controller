@@ -42,18 +42,18 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.1.9.tar.gz /root/mvos-0.1.9.tar.gz
+pct push 101 mvos-0.2.0.tar.gz /root/mvos-0.2.0.tar.gz
 pct enter 101                     # 接著照第 2 節安裝
 ```
 
 - `nesting=1` 是 jailer 切換 root（`pivot_root`）與建立網路 namespace 所需；AppArmor 仍然開著，不要改成 `unconfined`。
-- PVE 的 `kvm_intel nested` 若開著，job 有機會在 PVE 的 kernel 上再開 VM。這台 PVE 沒有其他 VM 需要巢狀虛擬化時，建議關掉。
+- PVE 的 `kvm_intel nested` 開著也無妨：job 預設看不到 CPU 的虛擬化功能，只有設了 `nested_virtualization` 的 pool 例外（見第 3 節）。
 - 範本沒有 SSH 伺服器；`ADMIN_CIDR` 仍要填，之後裝了才用得到。
 
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.1.9.tar.gz && cd mvos-0.1.9
+tar -xzf mvos-0.2.0.tar.gz && cd mvos-0.2.0
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -64,7 +64,7 @@ ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 mvos-controller selftest
 ```
 
-`selftest` 在這台機器上做一次快照，再連續還原 5 次，檢查寫入層已丟棄、時鐘已校正。
+`selftest` 在這台機器上做一次快照，再連續還原 5 次，檢查寫入層已丟棄、時鐘已校正，且 guest 看不到 CPU 的虛擬化功能。
 **失敗時**在 `/etc/mvos/mvos.toml` 的 `[global]` 加 `restore = "cold"` 再跑一次：行為相同，每個 runner 慢約 1 秒。
 
 ## 3. 設定 Repo
@@ -102,6 +102,31 @@ Builder 會把用完的閒置記憶體還給 L1（guest 的 page cache 除外；
 - 不要在 `/etc/mvos-registry/config.yml` 填上游帳密：該帳號的私有映像會讓所有 job 都拉得到。
 - 本機快取只有時間上限沒有容量上限，留意磁碟。
 
+### 巢狀虛擬化（job 裡開 VM）
+
+給需要 `/dev/kvm` 的 job，例如 Android 模擬器、QEMU 測試。預設關閉，以 pool 為單位開啟：
+
+```toml
+  [[repo.pool]]
+  label = "mvos-kvm"
+  nested_virtualization = true
+```
+
+宿主的 KVM 也要開：
+
+- **VM**：PVE 本來就要開（`preflight-pve.sh` 會檢查）；L1 上以 `NESTED=1 ADMIN_CIDR=… ./l1/install.sh` 重跑安裝。之後升級會沿用，`NESTED=0` 關閉。
+- **特權 LXC**：由 PVE 的 `kvm_intel`（或 `kvm_amd`）模組參數 `nested` 決定，新版 kernel 預設就是開的。
+
+設定後先跑 `mvos-controller selftest`：它會另外還原兩次，並在 guest 裡真的開一台小 VM。宿主沒開時，控制器會拒絕啟動並說明原因。
+
+開啟前請先考慮：
+
+- **隔離較弱**：這個 pool 的 job 能碰到宿主 kernel 的巢狀 KVM 程式碼，歷來有過逃逸漏洞；在 LXC 上那就是 PVE 的 kernel。只給信任的 repo 使用。
+- **Firecracker 官方未測試**這種用法，也建議正式環境關閉。
+- **速度**：宿主是 VM 時，job 裡的 VM 在第三層，中斷與缺頁會慢很多；LXC 少一層，較適合。
+- job 裡的 VM 用的是 pool 的 `memory_mib`，要留足。
+- Builder（`buildctl`）一律沒有 `/dev/kvm`；要在 build 過程用到就改用 job 內的 Docker。
+
 ## 4. 寫 workflow
 
 ```yaml
@@ -123,7 +148,7 @@ jobs:
 | `mvos-s3 object copy ./檔案 "cache/{bucket}/deps/…"` | 語言套件快取。本機路徑要以 `./` 或 `/` 開頭；job 只能寫 `deps/`，其他路徑會被拒絕 |
 
 Guest 是 Ubuntu 24.04，內建 Docker（含 Buildx、Compose）、Node.js 26、gh、git-lfs、cmake 與 C/C++ 工具鏈、Python 3。
-`container:`、`services:`、Docker 型 action 可用。Docker 的映像與快取隨 VM 丟棄，每個 job 重新下載；
+`container:`、`services:`、Docker 型 action 可用。有 `/dev/kvm` 的 pool，容器要加 `--device /dev/kvm`。Docker 的映像與快取隨 VM 丟棄，每個 job 重新下載；
 要跨 job 的層快取，用 `buildctl`（連到 Builder），推到 registry 加 `--output type=image,name=…,push=true`。
 要加套件就改 `guest/Dockerfile` 後重建部署包。
 
