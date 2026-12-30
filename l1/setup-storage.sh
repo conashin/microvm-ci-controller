@@ -3,7 +3,6 @@
 # `rc` alias it administers buckets with. RustFS must be running.
 # Needs RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY (the root keys) in the environment.
 set -eu
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 endpoint=${1:-http://10.255.0.1:9000}
 dir=${MVOS_ETC:-/etc/mvos}
 umask 077
