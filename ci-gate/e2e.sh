@@ -21,10 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-for f in dist/rootfs.ext4 .cache/target/x86_64-unknown-linux-musl/release/mvos-controller; do
-  [ -f "$f" ] || { echo "missing $f (build it first, see ci-gate/gate.sh)" >&2; exit 1; }
-done
-./deploy/stage.sh .cache/stage
+./ci-gate/stage.sh
 docker build -q -t mvos-e2e-l1 -f ci-gate/l1.Dockerfile ci-gate >/dev/null
 
 docker rm -f $l1 $gitea $mirror >/dev/null 2>&1 || true

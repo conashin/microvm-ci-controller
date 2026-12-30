@@ -204,7 +204,8 @@ jobs:
       - run: |
           printf 'FROM alpine:3.22\nRUN echo built-by-docker > /stamp\n' | docker build -t local/t -
           docker run --rm local/t cat /stamp | grep -q built-by-docker && printf '@%s@\n' docker-build-ok
-          docker run --rm alpine:3.22 wget -qO /dev/null https://api.github.com && printf '@%s@\n' container-net-ok
+          # A refusal is an answer too: GitHub limits requests by address, and hosted machines share theirs.
+          out=$(docker run --rm alpine:3.22 wget -qO /dev/null https://api.github.com 2>&1) || grep 'returned error: HTTP/' <<<"$out" && printf '@%s@\n' container-net-ok || echo "$out"
           printf 'services:\n  web:\n    image: alpine:3.22\n    command: sh -c "echo hello-from-web | nc -l -p 80"\n  client:\n    image: alpine:3.22\n    depends_on: [web]\n    command: sh -c "sleep 2; nc web 80 </dev/null"\n' > compose.yaml
           docker compose up --exit-code-from client > up.log 2>&1 || { cat up.log; exit 1; }
           grep -q 'client.*hello-from-web' up.log && printf '@%s@\n' compose-ok

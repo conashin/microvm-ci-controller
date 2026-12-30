@@ -30,14 +30,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ./ci-gate/gate.sh tier1
+      - name: Shell scripts
+        run: ./ci-gate/gate.sh lint
+      - name: Controller, format, lints and unit tests
+        run: ./ci-gate/gate.sh rust
+      - name: Controller, static build
+        run: ./ci-gate/gate.sh binary
+      - name: Static linking and CPU baseline
+        run: ./ci-gate/gate.sh baseline
+      - name: Firewall rules
+        run: ./ci-gate/gate.sh firewall
 
-  bundle:
+  # The bundle that everything below tests. Not proven yet, and named so.
+  build:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-    needs: check
-    # Not one of the runners this project provides: their guests have no KVM.
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
-    timeout-minutes: 180
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,18 +53,79 @@ jobs:
       - name: Tag matches the version
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' controller/Cargo.toml | head -1)"
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h .
-      - name: CI-Gate, all tiers
-        run: ./ci-gate/gate.sh
+      - name: Controller
+        run: ./ci-gate/gate.sh binary baseline
+      - name: Guest image
+        run: ./ci-gate/gate.sh rootfs
+      - name: Guest tools and runner hook
+        run: ./ci-gate/gate.sh guest
+      - name: Package
+        run: ./ci-gate/gate.sh package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mvos-bundle
+          name: unverified-bundle
           path: dist/mvos-*.tar.gz*
           compression-level: 0
           if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  # One machine each: a failure hides none of the others, and "Re-run failed
+  # jobs" repeats only what failed.
+  test:
+    name: ${{ matrix.step }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        step:
+          - selftest
+          - e2e
+          - install-lxc
+          - install-vm-alpine-cloud
+          - install-vm-alpine-cloud-next
+    # Not one of the runners this project provides: their guests have no KVM.
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name unverified-bundle --dir dist
+          cd dist && sha256sum -c mvos-*.sha256
+      - name: Test
+        run: ./ci-gate/gate.sh ${{ matrix.step }}
+
+  # The same files under the name that says they passed everything.
+  bundle:
+    needs: [check, build, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+    steps:
+      - name: Get the bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name unverified-bundle
+          sha256sum -c mvos-*.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mvos-bundle
+          path: mvos-*.tar.gz*
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
   # Separate, so nothing the build downloads ever runs next to a write token.
