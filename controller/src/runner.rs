@@ -2,7 +2,7 @@
 //! builder VM.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -73,6 +73,8 @@ pub struct RunnerSpec {
     pub repo: usize,
     pub pool: usize,
     pub name: String,
+    /// The platform's id of the runner, set as soon as it has one.
+    pub provider_id: Arc<OnceLock<u64>>,
 }
 
 struct Outcome {
@@ -170,22 +172,31 @@ async fn serve(
             vm.boot(flavor.size(), false, false).await?;
             images::wait_ready(&mut vm, Duration::from_secs(g.start_timeout_seconds)).await?;
         }
+        let stopped = || Outcome {
+            exit_code: None,
+            run_id: None,
+            timed_out: false,
+            job_started: None,
+            stopped: true,
+            credential: None,
+        };
         if control.borrow().stop {
-            return Ok(Outcome {
-                exit_code: None,
-                run_id: None,
-                timed_out: false,
-                job_started: None,
-                stopped: true,
-                credential: None,
-            });
+            return Ok(stopped());
         }
         let label = &shared.cfg.repos[spec.repo].pools[spec.pool].label;
         let work = g.state_dir.join("work").join(&spec.name);
-        let credential = shared.clients[spec.repo]
-            .register(&spec.name, label, &g.gitea_runner, &work)
-            .await
-            .context("registering the runner")?;
+        let client = &shared.clients[spec.repo];
+        let (credential, id) =
+            client.register(&spec.name, label, &g.gitea_runner, &work).await.context("registering the runner")?;
+        // From here on the manager asks the platform before it stops this runner.
+        // Until here it did not have to: without the credential there is no job.
+        let _ = spec.provider_id.set(id);
+        if control.borrow().stop {
+            if let Err(e) = client.delete_runner(id).await {
+                tracing::warn!(runner = spec.name, "removing its registration: {e:#}");
+            }
+            return Ok(stopped());
+        }
         vm.put_metadata(&metadata(shared, spec, &credential).await?).await?;
         let mut outcome = watch_job(shared, spec, &mut vm, &credential, control, updates).await?;
         outcome.credential = Some(credential);
