@@ -448,6 +448,7 @@ kill -TERM $CTL; wait $CTL || true
 check "status fails once the controller is gone" sh -c '! mvos-controller --config /etc/mvos/mvos.toml status'
 check "no namespaces" test -z "$(ip netns list)"
 check "no firecracker processes" sh -c '! pgrep -x firecracker'
+for p in $(pgrep -x firecracker || true); do echo "  $p: $(grep -E '^(State|PPid)' /proc/$p/status | xargs)"; done
 check "no jails" sh -c '! ls /var/lib/mvos/jail/firecracker/* 2>/dev/null | grep -q .'
 check "no runners registered" test "$(api /repos/ci/alpha/actions/runners | jq '.runners | length')" = 0
 check "firewall sets are empty" sh -c '! nft list set inet mvos guest | grep -q elements'

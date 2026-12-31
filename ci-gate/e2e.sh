@@ -45,7 +45,8 @@ token=$(docker exec -u git $gitea gitea admin user generate-access-token --usern
 docker run -d --name $mirror --network $net --ip $mirror_ip \
   -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io -e OTEL_TRACES_EXPORTER=none registry:3.1.5 >/dev/null
 
-docker run -d --name $l1 --network $net --privileged --device /dev/kvm \
+# --init: like the init of a real host, it reaps what a killed controller leaves behind.
+docker run -d --init --name $l1 --network $net --privileged --device /dev/kvm \
   -v "$PWD/.cache/stage":/stage:ro -v "$PWD/ci-gate":/gate:ro -v mvos-e2e-state:/var/lib/mvos \
   -e GITEA_URL=http://$gitea_ip:3000 -e GITEA_IP=$gitea_ip -e GITEA_TOKEN="$token" \
   -e MIRROR_IP=$mirror_ip -e FREE_PAGE_REPORTING="${FREE_PAGE_REPORTING:-true}" \
