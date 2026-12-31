@@ -139,12 +139,19 @@ impl Client {
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let mut req = self.request(Method::GET, path);
         let cached = self.cache.lock().await.get(path).cloned();
-        if let Some((etag, _)) = &cached {
-            req = req.header(header::IF_NONE_MATCH, etag);
-        }
-        let response = req.send().await?;
+        let send = || {
+            let mut req = self.request(Method::GET, path);
+            if let Some((etag, _)) = &cached {
+                req = req.header(header::IF_NONE_MATCH, etag);
+            }
+            req.send()
+        };
+        let response = match send().await {
+            // Typically a kept connection that the other side had closed.
+            Err(e) if !e.is_timeout() => send().await?,
+            first => first?,
+        };
         if response.status() == StatusCode::NOT_MODIFIED {
             let (_, body) = cached.context("304 without a cached body")?;
             return Ok(serde_json::from_value((*body).clone())?);
@@ -441,6 +448,51 @@ mod tests {
         ))
         .unwrap();
         (Client::new(&repo).unwrap(), dir)
+    }
+
+    #[tokio::test]
+    async fn reads_compressed_answers_and_survives_a_dropped_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // {"total_count": 1, "runners": [{"id": 7, "name": "r1", "busy": false, "status": "online"}]}
+        const BODY: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 21, 203, 193, 10, 128, 48, 12, 3, 208, 95, 25, 57, 123, 217, 73, 240,
+            87, 68, 100, 106, 133, 193, 236, 96, 109, 15, 50, 246, 239, 214, 83, 242, 2, 233, 208, 170, 169, 236, 103,
+            53, 86, 44, 33, 78, 1, 205, 152, 169, 137, 107, 237, 200, 151, 231, 236, 43, 167, 135, 188, 162, 69, 184,
+            14, 147, 215, 117, 167, 34, 228, 20, 77, 106, 255, 3, 149, 75, 102, 194, 216, 198, 7, 73, 251, 168, 141,
+            91, 0, 0, 0,
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut request = vec![0; 4096];
+            for answer in [false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let n = stream.read(&mut request).await.unwrap();
+                if answer {
+                    let head = String::from_utf8_lossy(&request[..n]).to_lowercase();
+                    assert!(head.contains("accept-encoding: gzip"), "{head}");
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        BODY.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(BODY).await.unwrap();
+                }
+            }
+        });
+        let token = std::env::temp_dir().join(format!("mvos-gzip-token-{}", std::process::id()));
+        std::fs::write(&token, "t").unwrap();
+        let repo = Repo {
+            name: "alice/app".into(),
+            provider: ProviderKind::Github,
+            api_url: Some(url),
+            token_file: token.clone(),
+            env: Default::default(),
+            pools: vec![],
+        };
+        assert_eq!(Client::new(&repo).unwrap().runners().await.unwrap()[0].name, "r1");
+        server.await.unwrap();
+        std::fs::remove_file(token).unwrap();
     }
 
     #[tokio::test]

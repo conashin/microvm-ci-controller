@@ -16,6 +16,12 @@ use crate::status::{self, State, Status};
 use crate::sys::{random_hex, unix_now};
 use crate::update::{self, Calm, News};
 
+/// A waiting runner that the platform has not seen for this long gets replaced:
+/// after an outage not every runner finds its way back.
+const OFFLINE_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long the last known queue stands in for one that cannot be read.
+const QUEUE_KEPT: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
     Starting,
@@ -32,10 +38,32 @@ struct Active {
     /// When the current phase began.
     since: Instant,
     provider_id: Option<u64>,
+    /// Since when the platform lists it as gone, or not at all.
+    offline: Option<Instant>,
     control: watch::Sender<Control>,
 }
 
 impl Active {
+    /// Take in what the platform says about this runner, `None` if it is not listed.
+    fn observe(&mut self, seen: Option<&Runner>, now: Instant) {
+        if let Some(r) = seen {
+            self.provider_id = Some(r.id);
+            if r.busy {
+                self.set(Phase::Busy);
+            } else if r.online && self.phase == Phase::Starting {
+                self.set(Phase::Idle);
+            }
+        }
+        self.offline = match seen {
+            Some(r) if r.online => None,
+            _ => self.offline.or(Some(now)),
+        };
+    }
+
+    fn lost(&self, now: Instant) -> bool {
+        self.phase == Phase::Idle && self.offline.is_some_and(|t| now - t >= OFFLINE_LIMIT)
+    }
+
     fn set(&mut self, phase: Phase) {
         if self.phase == phase || self.phase == Phase::Stopping {
             return;
@@ -63,6 +91,25 @@ struct Backoff {
     until: Option<Instant>,
 }
 
+/// The jobs a repo had waiting when the platform last said so.
+#[derive(Default)]
+struct Queue {
+    jobs: Vec<QueuedJob>,
+    read: Option<Instant>,
+}
+
+impl Queue {
+    /// The jobs to provide for. No answer does not mean that there are none.
+    fn update(&mut self, answer: Option<Vec<QueuedJob>>, now: Instant) -> Vec<QueuedJob> {
+        if let Some(jobs) = answer {
+            (self.jobs, self.read) = (jobs, Some(now));
+        } else if self.read.is_some_and(|t| now - t >= QUEUE_KEPT) {
+            *self = Self::default();
+        }
+        self.jobs.clone()
+    }
+}
+
 pub struct Manager {
     shared: Arc<Shared>,
     runners: BTreeMap<u32, Active>,
@@ -77,6 +124,7 @@ pub struct Manager {
     problem: Option<String>,
     errors: Vec<Option<String>>,
     waiting: Vec<Vec<u32>>,
+    queues: Vec<Queue>,
     news: watch::Receiver<News>,
     calm: Calm,
     /// The release being installed, and what does it.
@@ -89,6 +137,7 @@ impl Manager {
     pub fn new(shared: Arc<Shared>, started: u64, news: watch::Receiver<News>) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel(256);
         let errors = vec![None; shared.cfg.repos.len()];
+        let queues = shared.cfg.repos.iter().map(|_| Queue::default()).collect();
         let waiting = shared.cfg.repos.iter().map(|r| vec![0; r.pools.len()]).collect();
         Self {
             shared,
@@ -102,6 +151,7 @@ impl Manager {
             problem: None,
             errors,
             waiting,
+            queues,
             news,
             calm: Calm::new(),
             installing: None,
@@ -221,15 +271,9 @@ impl Manager {
 
     /// Update phases from what the platform reports.
     fn observe(&mut self, repo: usize, seen: &[Runner]) {
+        let now = Instant::now();
         for a in self.runners.values_mut().filter(|a| a.repo == repo) {
-            if let Some(r) = seen.iter().find(|r| r.name == a.name) {
-                a.provider_id = Some(r.id);
-                if r.busy {
-                    a.set(Phase::Busy);
-                } else if r.online && a.phase == Phase::Starting {
-                    a.set(Phase::Idle);
-                }
-            }
+            a.observe(seen.iter().find(|r| r.name == a.name), now);
         }
     }
 
@@ -260,11 +304,12 @@ impl Manager {
                     self.errors[i] = Some(format!("listing runners: {e:#}"));
                 }
             }
-            queued.push(client.queued_jobs().await.unwrap_or_else(|e| {
+            let answer = client.queued_jobs().await;
+            if let Err(e) = &answer {
                 tracing::warn!(repo = client.repo, "listing queued jobs: {e:#}");
                 self.errors[i].get_or_insert(format!("listing queued jobs: {e:#}"));
-                Vec::new()
-            }));
+            }
+            queued.push(self.queues[i].update(answer.ok(), Instant::now()));
         }
         self.expire().await;
         self.builders_tick(&queued);
@@ -399,6 +444,7 @@ impl Manager {
                 phase: Phase::Starting,
                 since: Instant::now(),
                 provider_id: None,
+                offline: None,
                 control,
             },
         );
@@ -439,7 +485,7 @@ impl Manager {
         a.set(Phase::Stopping);
     }
 
-    /// Runners that never came online or have idled for too long are replaced.
+    /// Runners that never came online, went offline or have idled for too long are replaced.
     async fn expire(&mut self) {
         let g = &self.shared.cfg.global;
         let start_limit = Duration::from_secs(g.start_timeout_seconds);
@@ -454,6 +500,12 @@ impl Manager {
             .map(|(slot, _)| *slot)
             .collect();
         for slot in old {
+            self.stop_runner(slot).await;
+        }
+        let now = Instant::now();
+        let lost: Vec<u32> = self.runners.iter().filter(|(_, a)| a.lost(now)).map(|(slot, _)| *slot).collect();
+        for slot in lost {
+            tracing::warn!(runner = self.runners[&slot].name, "offline for too long, replacing it");
             self.stop_runner(slot).await;
         }
     }
@@ -552,6 +604,54 @@ fn orphans<'a>(seen: &'a [Runner], prefix: &str, live: &[&str]) -> Vec<&'a Runne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_runner_that_stays_offline_is_lost() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let runner = |online, busy| Runner { id: 1, name: "r".into(), online, busy };
+        let new = || Active {
+            repo: 0,
+            pool: 0,
+            name: "r".into(),
+            phase: Phase::Starting,
+            since: start,
+            provider_id: None,
+            offline: None,
+            control: watch::channel(Control::default()).0,
+        };
+        let mut a = new();
+        a.observe(Some(&runner(false, false)), at(0));
+        assert!(!a.lost(at(900)), "one that is starting has a limit of its own");
+        a.observe(Some(&runner(true, false)), at(10));
+        // Offline, back for a moment, offline again, then not even listed.
+        a.observe(Some(&runner(false, false)), at(20));
+        a.observe(Some(&runner(true, false)), at(300));
+        a.observe(Some(&runner(false, false)), at(310));
+        a.observe(None, at(400));
+        assert!(!a.lost(at(609)));
+        assert!(a.lost(at(610)));
+        // With a job it is left alone, whatever the platform sees of it.
+        let mut a = new();
+        a.observe(Some(&runner(true, true)), at(0));
+        a.observe(Some(&runner(false, true)), at(10));
+        assert!(!a.lost(at(9000)));
+    }
+
+    #[test]
+    fn a_queue_that_cannot_be_read_is_not_empty() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let job = || QueuedJob { labels: vec!["mvos".into()] };
+        let mut q = Queue::default();
+        assert_eq!(q.update(None, at(0)).len(), 0);
+        assert_eq!(q.update(Some(vec![job(), job()]), at(10)).len(), 2);
+        assert_eq!(q.update(None, at(609)).len(), 2);
+        assert_eq!(q.update(None, at(610)).len(), 0, "too old to go by");
+        q.update(Some(vec![job()]), at(620));
+        assert_eq!(q.update(Some(vec![]), at(630)).len(), 0);
+        assert_eq!(q.update(None, at(640)).len(), 0);
+    }
 
     #[test]
     fn only_this_hosts_dead_runners_are_orphans() {
