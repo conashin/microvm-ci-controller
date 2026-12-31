@@ -21,6 +21,18 @@ ci-gate/gate.sh e2e      # 只跑一個步驟；清單見 gate.sh 開頭與 ci.y
 全部通過後，`bundle` 才以 `mvos-bundle` 為名上傳同一份檔案。`unverified-bundle` 還沒通過測試，不要拿去部署。
 某一項失敗時，其他項目照常跑完；按 **Re-run failed jobs** 只重跑失敗的部分。
 
+`.github/workflows/update.yml`：每週日 19:43 UTC 或手動執行，檢查 `versions.lock` 的新版本。有新版就：
+
+1. 更新 `versions.lock`；目前版本已發布過的話，版本號加一。
+2. 開 PR（分支 `update/versions`），並在上面跑完整 CI-Gate，重建映像與部署包。
+3. 由人確認通過後合併，再推 `v<版本>` tag 發布。**不會自動合併、發布或升級主機。**
+
+- 需先在 Settings → Actions → General 勾選 **Allow GitHub Actions to create and approve pull requests**。
+- 這個分支由程式管理：下次有新版時會整個重建，不要在上面手動修改。
+- 不追蹤：`vmlinux-test`、更新的 Alpine 或 Ubuntu 大版本，以及 `versions.lock` 以外的版本（基底映像、Rust、測試用的 Gitea）。
+- repo 連續 60 天沒有活動時，GitHub 會停用公開 repo 的排程，要到 Actions 頁面重新啟用。
+- 本機執行：`deploy/update.sh`；只改版本號用 `deploy/bump.sh`。
+
 完整 CI-Gate 需要 `/dev/kvm`、巢狀虛擬化和約 16 GB 記憶體（安裝測試的 VM 就占 7 GB）。GitHub 公開 repo 的標準 runner 是 16 GB，私有 repo 只有 8 GB；GitHub 也不正式支援巢狀虛擬化，但標準 runner 實測可行。部署包約 1 GB，私有 repo 要留意 artifact 儲存額度。
 
 | 目錄 | 內容 |
