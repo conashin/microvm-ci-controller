@@ -152,7 +152,8 @@ jobs:
           docker run --rm -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
             -v "$PWD":/w -w /w alpine:3.24 sh -ec "
               apk add -q cosign
-              cosign sign-blob --yes --bundle $file.sigstore.json $file"
+              cosign sign-blob --yes --bundle $file.sigstore.json $file
+              chmod 644 $file.sigstore.json"
           for v in 3.24 3.25; do
             docker run --rm -v "$PWD":/w:ro -w /w alpine:$v sh -ec "
               apk add -q cosign

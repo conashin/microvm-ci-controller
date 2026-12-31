@@ -19,12 +19,10 @@ is_version() { echo "$1" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; }
 installed() { mvos-controller --version | cut -d' ' -f2; }
 
 check() {
+  # The controller that an update has just started asks too: wait for the outcome.
+  flock "$dir/lock" true
   # One that a power cut interrupted has to be finished.
-  if [ -f "$dir/applying" ]; then
-    # While it is under way, this is the controller it has just started.
-    ! flock -n "$dir/lock" true || cut -d' ' -f1 "$dir/applying"
-    return
-  fi
+  if [ -f "$dir/applying" ]; then cut -d' ' -f1 "$dir/applying"; return; fi
   latest=$(get --max-time 60 "https://api.github.com/repos/$repo/releases/latest" | jq -r '.tag_name | ltrimstr("v")')
   is_version "$latest" || die "the newest release has an odd version: $latest"
   now=$(installed)

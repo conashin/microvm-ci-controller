@@ -146,7 +146,9 @@ idle() { api /repos/ci/app/actions/runners | jq -e '[.runners[]? | select(.statu
 verdicts() { vm 'cat /var/lib/mvos/results.jsonl 2>/dev/null' | jq -s 'map(select(.passed and .artifacts_promoted)) | length'; }
 workflow() { # number
   cat > wf.yml <<EOF
-on: [push]
+on:
+  push:
+    paths: [.gitea/workflows/w$1.yml] # or each push would run the ones before again
 jobs:
   j$1:
     runs-on: mvos
@@ -200,9 +202,6 @@ wait_for 700 "a warm runner after the upgrade" idle
 workflow 3
 wait_for 900 "the third job to pass the gate" passed_jobs 3
 pass "job passes after an upgrade"
-check "logs are rotated and the services keep running" vm 'logrotate -f /etc/logrotate.conf &&
-  ls /var/log/mvos/controller.log-* /var/lib/mvos/results.jsonl-* && rc-service crond status && mvos-controller status'
-
 if [ -n "$lxc" ]; then
   echo "== automatic updates: a release that works, then one that does not"
   # Copies of this bundle with other version numbers. Only GitHub and the
@@ -265,9 +264,12 @@ EOF
   workflow 5
   wait_for 900 "the fifth job to pass the gate" passed_jobs 5
   pass "job passes after going back"
-  vm 'rc-service mvos-controller restart'
-  wait_for 300 "status to tell about it" vm "mvos-controller status | grep '^update: $bad was tried'"
+  wait_for 60 "status to tell about it" vm "mvos-controller status | grep '^update: $bad was tried'"
   vm 'mvos-controller status; ls /var/lib/mvos/update /var/lib/mvos/snapshots; grep Z /var/log/mvos/update.log' || true
 fi
+
+# Last: this empties the file that the jobs are counted in.
+check "logs are rotated and the services keep running" vm 'logrotate -f /etc/logrotate.conf &&
+  ls /var/log/mvos/controller.log-* /var/lib/mvos/results.jsonl-* && rc-service crond status && mvos-controller status'
 
 [ $FAILED = 0 ] && echo "VM INSTALL PASSED" || { diag; echo "VM INSTALL FAILED"; exit 1; }

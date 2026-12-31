@@ -98,7 +98,7 @@ try fetch 0.12.0 > /dev/null
 echo "0.12.0 0.10.0" > $dir/applying
 install /tmp/mvos-0.12.0/bin/* $s/
 is "an interrupted update is offered again" 0.12.0 "$(mvos-update check)"
-is "but not while it runs" "" "$(flock -o $dir/lock mvos-update check)"
+is "but not while it runs" "" "$(flock -o $dir/lock timeout 2 mvos-update check)"
 is "nor started twice" no "$(flock -o $dir/lock mvos-update fetch 0.12.0 2>/dev/null && echo yes || echo no)"
 is "and can be finished" "yes yes 0.12.0" "$(try fetch 0.12.0) $(try apply 0.12.0) $(version)"
 is "which forgets the failure before" "" "$(ls $dir/failed $dir/applying 2>/dev/null || true)"
