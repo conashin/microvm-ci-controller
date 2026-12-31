@@ -15,6 +15,7 @@ pub struct Config {
     pub storage: Option<Storage>,
     pub builder: Option<Builder>,
     pub webhook: Option<Webhook>,
+    pub update: Option<Update>,
     #[serde(rename = "repo")]
     pub repos: Vec<Repo>,
 }
@@ -183,6 +184,25 @@ pub struct Webhook {
     pub secret_file: PathBuf,
 }
 
+/// Looking for new releases of mvos; nothing does without this section.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Update {
+    /// Install them too, instead of only showing them in `status`.
+    pub install: bool,
+    pub check_hours: u64,
+    /// How long no job must have been running or queued.
+    pub idle_minutes: u64,
+    /// After this, take no new jobs until it is installed.
+    pub max_wait_hours: u64,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Self { install: false, check_hours: 24, idle_minutes: 5, max_wait_hours: 72 }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -258,6 +278,11 @@ impl Config {
         let g = &self.global;
         ensure!(g.max_runners > 0, "global.max_runners must be at least 1");
         ensure!(g.poll_seconds > 0, "global.poll_seconds must be at least 1");
+        if let Some(u) = &self.update {
+            ensure!((1..=720).contains(&u.check_hours), "update.check_hours must be 1..=720");
+            ensure!(u.idle_minutes <= 1440, "update.idle_minutes must be at most 1440");
+            ensure!((1..=720).contains(&u.max_wait_hours), "update.max_wait_hours must be 1..=720");
+        }
         ensure!(!self.repos.is_empty(), "at least one [[repo]] is required");
         let mut names = HashSet::new();
         let mut warm_runners = 0u32;
@@ -382,6 +407,14 @@ mod tests {
             Config::parse(&with(1)).unwrap();
             assert!(Config::parse(&with(0)).is_err());
         }
+    }
+
+    #[test]
+    fn updates_are_off_then_only_shown_unless_asked_for() {
+        assert!(Config::parse(BASE).unwrap().update.is_none());
+        assert!(!Config::parse(&format!("{BASE}\n[update]\n")).unwrap().update.unwrap().install);
+        assert!(Config::parse(&format!("{BASE}\n[update]\ninstall = true\n")).unwrap().update.unwrap().install);
+        assert!(Config::parse(&format!("{BASE}\n[update]\ncheck_hours = 0\n")).is_err());
     }
 
     #[test]

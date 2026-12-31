@@ -63,6 +63,15 @@ env = { DEPLOY_ENV = "ci" }
   # needs nested KVM: read "巢狀虛擬化" in README.md first.
   # nested_virtualization = true
 
+# Look for new releases of mvos and show them in `mvos-controller status`.
+# With install = true they are installed as well, once no job has been running or
+# queued for idle_minutes. Read "自動更新" in README.md first.
+# [update]
+# install = false
+# check_hours = 24
+# idle_minutes = 5
+# max_wait_hours = 72           # then finish the running jobs first and take no new ones
+
 # [[repo]]
 # name = "team/project"
 # provider = "gitea"

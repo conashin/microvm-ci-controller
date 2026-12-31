@@ -1,7 +1,7 @@
 #!/bin/sh
 # The build-time CI gate. A deploy bundle is good only if every step passes.
 #   ci-gate/gate.sh            everything, in order (needs nested KVM)
-#   ci-gate/gate.sh tier1      what needs no KVM: lint rust binary baseline firewall
+#   ci-gate/gate.sh tier1      what needs no KVM: lint rust binary baseline firewall updater
 #   ci-gate/gate.sh STEP...    single steps, as .github/workflows/ci.yml runs them
 # install-* test the bundle in dist/. So do selftest and e2e on a machine that
 # has built nothing; elsewhere they use the build itself.
@@ -31,7 +31,7 @@ run() {
     lint)
       say "shellcheck"
       docker run --rm -v "$PWD":/src -w /src koalaman/shellcheck:stable -S warning \
-        ci-gate/*.sh deploy/*.sh l1/*.sh guest/build-rootfs.sh guest/init guest/agent \
+        ci-gate/*.sh deploy/*.sh l1/*.sh l1/mvos-update guest/build-rootfs.sh guest/init guest/agent \
         guest/job-started.sh guest/buildctl guest/mvos-s3 guest/mvos-cache-opts
       for s in $vm_steps; do
         grep -qx " *- $s" .github/workflows/ci.yml || { echo "ci.yml does not run $s" >&2; exit 1; }
@@ -54,6 +54,10 @@ run() {
       docker build -q -t mvos-gate -f ci-gate/check.Dockerfile ci-gate >/dev/null
       docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
         -v "$PWD/l1":/l1:ro -v "$PWD/ci-gate":/gate:ro mvos-gate /gate/nft-check.sh ;;
+    updater)
+      say "updates are verified, installed and taken back"
+      docker build -q -t mvos-gate -f ci-gate/check.Dockerfile ci-gate >/dev/null
+      docker run --rm --network none -v "$PWD/l1/mvos-update":/mvos-update:ro -v "$PWD/ci-gate":/gate:ro mvos-gate /gate/update-check.sh ;;
     rootfs)
       say "root filesystem"
       ./guest/build-rootfs.sh ;;
@@ -85,7 +89,7 @@ run() {
   esac
 }
 
-tier1="lint rust binary baseline firewall"
+tier1="lint rust binary baseline firewall updater"
 case ${1:-all} in
   tier1)
     for s in $tier1; do run "$s"; done

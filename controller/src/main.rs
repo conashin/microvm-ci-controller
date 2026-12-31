@@ -11,6 +11,7 @@ mod selftest;
 mod status;
 mod storage;
 mod sys;
+mod update;
 mod vm;
 mod webhook;
 
@@ -82,23 +83,28 @@ async fn main() -> Result<()> {
         return selftest::run(&shared).await;
     }
     if command == "bake" || shared.cfg.global.restore == RestoreMode::Snapshot {
-        let pools = shared.cfg.repos.iter().enumerate().flat_map(|(ri, r)| (0..r.pools.len()).map(move |pi| (ri, pi)));
-        let flavors: BTreeSet<images::Flavor> = pools.map(|(ri, pi)| shared.flavor(ri, pi)).collect();
-        for flavor in flavors {
+        for flavor in flavors(&shared) {
             shared.images.bake(flavor, shared.bake_slot()).await?;
         }
     }
     if command == "bake" {
         return Ok(());
     }
+    // Every release brings its own, and they are as large as the guests' memory.
+    let used: Vec<PathBuf> = flavors(&shared).into_iter().map(|f| shared.images.snapshot_dir(f)).collect();
+    shared.images.remove_other_snapshots(&used).await?;
 
     let nudge = Arc::new(Notify::new());
     if let Some(w) = &shared.cfg.webhook {
         webhook::serve(w, nudge.clone()).await?;
     }
+    let (news_tx, news) = tokio::sync::watch::channel(update::News::default());
+    if let Some(u) = &shared.cfg.update {
+        tokio::spawn(update::watch(u.clone(), shared.cfg.global.state_dir.clone(), news_tx));
+    }
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
-    manager::Manager::new(shared, started)
+    manager::Manager::new(shared, started, news)
         .run(nudge, async move {
             tokio::select! {
                 _ = term.recv() => {}
@@ -126,6 +132,11 @@ fn require_nested_kvm(cfg: &Config) -> Result<()> {
          install.sh again with NESTED=1; in a container, turn it on in the host's KVM module (see README.md)"
     );
     Ok(())
+}
+
+fn flavors(shared: &Shared) -> BTreeSet<images::Flavor> {
+    let pools = shared.cfg.repos.iter().enumerate().flat_map(|(ri, r)| (0..r.pools.len()).map(move |pi| (ri, pi)));
+    pools.map(|(ri, pi)| shared.flavor(ri, pi)).collect()
 }
 
 async fn build_shared(cfg: Config, online: bool) -> Result<Arc<Shared>> {

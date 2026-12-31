@@ -34,6 +34,9 @@ pub struct Status {
     pub updated: u64,
     /// Why no runners are being started, if that is so.
     pub problem: Option<String>,
+    /// About a newer release.
+    #[serde(default)]
+    pub update: Option<String>,
     pub max_runners: u32,
     pub memory_mib: u64,
     pub memory_budget_mib: u64,
@@ -79,6 +82,7 @@ impl Status {
             started,
             updated: unix_now(),
             problem: None,
+            update: None,
             max_runners: g.max_runners,
             memory_mib: 0,
             memory_budget_mib: g.memory_budget_mib,
@@ -183,6 +187,9 @@ fn render(status: &Status, results: &[Value], now: u64) -> String {
     if let Some(p) = &status.problem {
         line(format!("PROBLEM: {p}"));
     }
+    if let Some(u) = &status.update {
+        line(format!("update: {u}"));
+    }
     let runners: usize = status.repos.iter().flat_map(|r| &r.pools).map(|p| p.runners.len()).sum();
     line(format!(
         "runners {runners}/{}, memory {}/{} MiB",
@@ -236,6 +243,7 @@ mod tests {
         let mut s = Status::new(&Global::default(), State::Running, 1000);
         s.updated = 8000;
         s.memory_mib = 4096;
+        s.update = Some("9.9.9 is available".into());
         s.repos.push(Repo {
             name: "alice/app".into(),
             error: Some("listing runners: 401 Unauthorized".into()),
@@ -262,6 +270,7 @@ mod tests {
         for expected in [
             "running, up 1h56m",
             "updated 5s ago",
+            "update: 9.9.9 is available",
             "runners 1/8, memory 4096/32768 MiB",
             "alice/app  (builder started)",
             "PROBLEM: listing runners: 401",

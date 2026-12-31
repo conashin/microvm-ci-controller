@@ -59,6 +59,7 @@ if [ -n "$kvm" ]; then
 fi
 
 install -m 0755 "$bundle"/bin/* /usr/local/bin/
+install -m 0755 "$bundle"/l1/mvos-update /usr/local/bin/
 install -d /usr/local/share/mvos /var/lib/mvos /var/log/mvos /etc/mvos/nft.d
 install -m 0644 "$bundle"/images/vmlinux "$bundle"/images/rootfs.ext4 /usr/local/share/mvos/
 
