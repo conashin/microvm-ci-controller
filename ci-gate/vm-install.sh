@@ -52,7 +52,7 @@ if [ -n "${LXC:-}" ]; then
   set -- --privileged -v /var/lib/lxc -v "$LXC":/template.tar.xz:ro -v "$PWD/docs/operations.md":/operations.md:ro
   run=mvos-lxctest
 else
-  set -- --device /dev/kvm -v "$kernel":/test-vmlinux:ro -v "${IMAGE:-$(ls "$PWD"/.cache/dl/generic_alpine-*.qcow2)}":/base.qcow2:ro
+  set -- --device /dev/kvm -v "$kernel":/test-vmlinux:ro -v "${IMAGE:-$PWD/.cache/dl/$(awk '$1 == "alpine-cloud" {n = split($4, p, "/"); print p[n]}' versions.lock)}":/base.qcow2:ro
   run=mvos-vmtest
 fi
 docker run --rm --name $vm --network $net "$@" -v "$bundle":/bundle.tar.gz:ro -v "$PWD/ci-gate":/gate:ro \

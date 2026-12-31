@@ -1,0 +1,122 @@
+name: Update versions
+
+# Once a week: look for new versions of what versions.lock pins, open a pull
+# request with them and run the whole CI-Gate on it, which builds the guest image
+# and the bundle. Merging and tagging stay with a person.
+
+on:
+  schedule:
+    - cron: "43 19 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+
+env:
+  BRANCH: update/versions
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      BASE: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Look for new versions
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=0
+          ./deploy/update.sh > "$RUNNER_TEMP/changes" 2> "$RUNNER_TEMP/problems" || status=$?
+          cat "$RUNNER_TEMP/problems" >&2
+          { echo "### Changes"; cat "$RUNNER_TEMP/changes"; echo "### Problems"; cat "$RUNNER_TEMP/problems"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "complete=$([ $status = 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Publish them on a branch
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet; then echo "everything is up to date"; exit 0; fi
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' controller/Cargo.toml | head -1)
+          if gh api "repos/$GH_REPO/git/ref/tags/v$version" --silent 2>/dev/null; then
+            version=$(./deploy/bump.sh)
+          fi
+          # Not one from a fork, where anybody can name a branch like this.
+          open=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository | not) | .number')
+          if [ -n "$open" ] && git fetch -q --depth 1 origin "$BRANCH" && git diff --quiet FETCH_HEAD -- versions.lock; then
+            echo "pull request $open already has these versions"
+            exit 0
+          fi
+          # Through the API, so that GitHub signs the commit. On a branch of its own
+          # first: a pull request is closed when its branch equals the base.
+          base=$(git rev-parse HEAD)
+          next=$BRANCH-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$next" -f sha="$base" --silent
+          trap 'gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$next" --silent' EXIT
+          commit=$(git diff --name-only | while read -r f; do
+            base64 -w0 "$f" | jq -R --arg p "$f" '{path: $p, contents: .}'
+          done | jq -s --arg repo "$GH_REPO" --arg branch "$next" --arg base "$base" \
+            --arg title "Update pinned versions ($version)" --rawfile body "$RUNNER_TEMP/changes" '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $base,
+                message: {headline: $title, body: $body},
+                fileChanges: {additions: .}
+              }}
+            }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid')
+          echo "commit $commit"
+          gh api -X PATCH "repos/$GH_REPO/git/refs/heads/$BRANCH" -f sha="$commit" -F force=true --silent 2>/dev/null ||
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" --silent
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "open=$open" >> "$GITHUB_OUTPUT"
+      # Started here because GitHub starts no workflow for what this token pushes.
+      - name: Start the CI-Gate
+        if: steps.publish.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref "$BRANCH"
+      - name: Open the pull request
+        if: steps.publish.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.publish.outputs.version }}
+          OPEN: ${{ steps.publish.outputs.open }}
+        run: |
+          {
+            cat "$RUNNER_TEMP/changes"
+            if [ -s "$RUNNER_TEMP/problems" ]; then
+              printf '\n**Could not be checked**\n```\n'; cat "$RUNNER_TEMP/problems"; printf '```\n'
+            fi
+            printf '\nThe full CI-Gate runs on this branch: %s\n' \
+              "$GITHUB_SERVER_URL/$GH_REPO/actions/workflows/ci.yml?query=branch%3A${BRANCH%/*}%2F${BRANCH#*/}"
+            printf 'Merge only when it has passed, then push the tag `v%s` to release.\n' "$VERSION"
+          } > "$RUNNER_TEMP/body"
+          title="Update pinned versions ($VERSION)"
+          if [ -n "$OPEN" ]; then
+            gh pr edit "$OPEN" --title "$title" --body-file "$RUNNER_TEMP/body"
+          else
+            gh pr create --head "$BRANCH" --base "$BASE" --title "$title" --body-file "$RUNNER_TEMP/body" || {
+              echo "::error::Allow it under Settings, Actions, General: GitHub Actions may create pull requests"
+              exit 1
+            }
+          fi
+      - name: Report what could not be checked
+        if: steps.look.outputs.complete != 'true'
+        run: |
+          echo "::error::Some versions could not be checked, see the summary"
+          exit 1

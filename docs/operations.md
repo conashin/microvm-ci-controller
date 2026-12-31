@@ -171,5 +171,5 @@ AppArmor 是關閉的。要更新 kernel：改 `versions.lock` 的三個 `kernel
 
 ## 6. 升級
 
-GitHub 會拒絕太舊的 runner，**至少每 30 天**更新一次：改 `versions.lock` 的 `actions-runner`（版本與 sha256），重跑 `ci-gate/gate.sh`，在 L1 上解開新部署包後再跑一次 `install.sh`（會停止控制器、更新、再啟動；執行中的 job 會中斷，設定檔保留）。
+GitHub 會拒絕太舊的 runner，**至少每 30 天**更新一次：用自動更新的 PR（見 repo 的 `README.md`），或執行 `deploy/update.sh actions-runner` 後重跑 `ci-gate/gate.sh`。新版發布後，在 L1 上解開部署包再跑一次 `install.sh`（會停止控制器、更新、再啟動；執行中的 job 會中斷，設定檔保留）。
 rootfs、kernel、Firecracker 或 CPU（例如改了 VM 的 CPU type 或 flags）改變後，控制器啟動時會自動重新 bake。舊快照留在 `/var/lib/mvos/snapshots/`，可直接刪除。
