@@ -51,13 +51,18 @@ jobs:
         run: |
           if git diff --quiet; then echo "everything is up to date"; exit 0; fi
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' controller/Cargo.toml | head -1)
-          if gh api "repos/$GH_REPO/git/ref/tags/v$version" --silent 2>/dev/null; then
-            version=$(./deploy/bump.sh)
+          # What only the tests use needs no release.
+          release=
+          if grep -qvE '^- `(alpine-cloud|lxc-template)' "$RUNNER_TEMP/changes"; then
+            release=1
+            if gh api "repos/$GH_REPO/git/ref/tags/v$version" --silent 2>/dev/null; then
+              version=$(./deploy/bump.sh)
+            fi
           fi
           # Not one from a fork, where anybody can name a branch like this.
           open=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository \
             --jq '.[] | select(.isCrossRepository | not) | .number')
-          if [ -n "$open" ] && git fetch -q --depth 1 origin "$BRANCH" && git diff --quiet FETCH_HEAD -- versions.lock; then
+          if [ -n "$open" ] && git fetch -q --depth 1 origin "$BRANCH" && git diff --quiet FETCH_HEAD -- versions.lock controller/Cargo.toml; then
             echo "pull request $open already has these versions"
             exit 0
           fi
@@ -70,7 +75,7 @@ jobs:
           commit=$(git diff --name-only | while read -r f; do
             base64 -w0 "$f" | jq -R --arg p "$f" '{path: $p, contents: .}'
           done | jq -s --arg repo "$GH_REPO" --arg branch "$next" --arg base "$base" \
-            --arg title "Update pinned versions ($version)" --rawfile body "$RUNNER_TEMP/changes" '{
+            --arg title "Update pinned versions${release:+ ($version)}" --rawfile body "$RUNNER_TEMP/changes" '{
               query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
               variables: {input: {
                 branch: {repositoryNameWithOwner: $repo, branchName: $branch},
@@ -82,31 +87,37 @@ jobs:
           echo "commit $commit"
           gh api -X PATCH "repos/$GH_REPO/git/refs/heads/$BRANCH" -f sha="$commit" -F force=true --silent 2>/dev/null ||
             gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" --silent
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=${release:+$version}" >> "$GITHUB_OUTPUT"
           echo "open=$open" >> "$GITHUB_OUTPUT"
       # Started here because GitHub starts no workflow for what this token pushes.
       - name: Start the CI-Gate
-        if: steps.publish.outputs.version
+        if: steps.publish.outputs.commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run ci.yml --ref "$BRANCH"
       - name: Open the pull request
-        if: steps.publish.outputs.version
+        if: steps.publish.outputs.commit
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.publish.outputs.version }}
           OPEN: ${{ steps.publish.outputs.open }}
+          COMPLETE: ${{ steps.look.outputs.complete }}
         run: |
           {
             cat "$RUNNER_TEMP/changes"
-            if [ -s "$RUNNER_TEMP/problems" ]; then
+            if [ "$COMPLETE" != true ]; then
               printf '\n**Could not be checked**\n```\n'; cat "$RUNNER_TEMP/problems"; printf '```\n'
             fi
             printf '\nThe full CI-Gate runs on this branch: %s\n' \
               "$GITHUB_SERVER_URL/$GH_REPO/actions/workflows/ci.yml?query=branch%3A${BRANCH%/*}%2F${BRANCH#*/}"
-            printf 'Merge only when it has passed, then push the tag `v%s` to release.\n' "$VERSION"
+            if [ -n "$VERSION" ]; then
+              printf 'Merge only when it has passed, then push the tag `v%s` to release.\n' "$VERSION"
+            else
+              printf 'Merge only when it has passed. Only the tests use these, so there is nothing to release.\n'
+            fi
           } > "$RUNNER_TEMP/body"
-          title="Update pinned versions ($VERSION)"
+          title="Update pinned versions${VERSION:+ ($VERSION)}"
           if [ -n "$OPEN" ]; then
             gh pr edit "$OPEN" --title "$title" --body-file "$RUNNER_TEMP/body"
           else

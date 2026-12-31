@@ -59,14 +59,14 @@ listed() {
 
 alpine() {
   branch=$(field "$1" 2 | cut -d. -f1,2)
-  re=$(swap "$branch" . '\.')
+  re=$(swap "$branch" . '[.]')
   listed "$1" "https://dl-cdn.alpinelinux.org/alpine/v$branch/releases/cloud/" \
     "(generic_)?alpine-$re\.[0-9]+-x86_64(-bios)?-cloudinit-r[0-9]+\.qcow2" 's/.*alpine-([0-9.]+)-x86_64.*/\1/'
 }
 
 lxc_template() {
   branch=$(field lxc-template 2 | cut -d- -f1)
-  re=$(swap "$branch" . '\.')
+  re=$(swap "$branch" . '[.]')
   listed lxc-template https://download.proxmox.com/images/system/ \
     "alpine-$re-default_[0-9]{8}_amd64\.tar\.xz" 's/alpine-([0-9.]+)-default_([0-9]+)_.*/\1-\2/'
 }
