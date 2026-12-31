@@ -219,12 +219,36 @@ pub struct Repo {
     /// API root. Defaults to `https://api.github.com`; required for Gitea
     /// (the instance URL, without `/api/v1`), which guests also use.
     pub api_url: Option<String>,
-    pub token_file: PathBuf,
+    pub token_file: Option<PathBuf>,
+    /// GitHub only, instead of `token_file`.
+    pub github_app: Option<GithubApp>,
     /// Extra environment variables for every job of this repo.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(rename = "pool")]
     pub pools: Vec<Pool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubApp {
+    /// Its client ID or its App ID.
+    #[serde(deserialize_with = "number_or_string")]
+    pub id: String,
+    pub private_key_file: PathBuf,
+}
+
+fn number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Text(String),
+    }
+    Ok(match Id::deserialize(d)? {
+        Id::Number(n) => n.to_string(),
+        Id::Text(s) => s,
+    })
 }
 
 impl Repo {
@@ -303,6 +327,17 @@ impl Config {
             ensure!(names.insert(r.name.to_ascii_lowercase()), "duplicate repo {}", r.name);
             if r.provider == ProviderKind::Gitea && r.api_url.is_none() {
                 bail!("{}: provider \"gitea\" needs api_url", r.name);
+            }
+            match (r.provider, &r.token_file, &r.github_app) {
+                (_, Some(_), None) => {}
+                (ProviderKind::Github, None, Some(app)) => ensure!(
+                    !app.id.is_empty() && app.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'),
+                    "{}: github_app.id {:?} is neither a client ID nor an App ID",
+                    r.name,
+                    app.id
+                ),
+                (ProviderKind::Github, ..) => bail!("{}: needs either token_file or github_app", r.name),
+                (ProviderKind::Gitea, ..) => bail!("{}: provider \"gitea\" needs token_file, not github_app", r.name),
             }
             for k in r.env.keys() {
                 ensure!(
@@ -396,6 +431,23 @@ mod tests {
         ] {
             assert!(Config::parse(&BASE.replace(from, to)).is_err(), "{to} accepted");
         }
+    }
+
+    #[test]
+    fn github_repos_log_in_with_a_token_or_as_an_app() {
+        let token = "token_file = \"/etc/mvos/token\"";
+        let with = |auth: &str| Config::parse(&BASE.replace(token, auth));
+        let app = |id: &str| format!("github_app = {{ id = {id}, private_key_file = \"/k\" }}");
+        for (id, want) in [("123", "123"), ("\"123\"", "123"), ("\"Iv23li.x\"", "Iv23li.x")] {
+            let c = with(&app(id)).unwrap();
+            assert_eq!(c.repos[0].github_app.as_ref().unwrap().id, want);
+        }
+        assert!(with(&app("\"a b\"")).is_err());
+        assert!(with("").is_err());
+        assert!(with(&format!("{token}\n{}", app("1"))).is_err());
+        let gitea = BASE.replace("\"github\"", "\"gitea\"\napi_url = \"http://git.example\"");
+        assert!(Config::parse(&gitea).is_ok());
+        assert!(Config::parse(&gitea.replace(token, &app("1"))).is_err());
     }
 
     #[test]

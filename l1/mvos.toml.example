@@ -40,6 +40,9 @@ provider = "github"
 # Fine-grained token for this repository with "Administration: read and write"
 # and "Actions: read". File mode 0600.
 token_file = "/etc/mvos/github-token"
+# Or a GitHub App with the same permissions, installed on this repository:
+# its tokens renew themselves. Instead of token_file:
+# github_app = { id = "Iv23li...", private_key_file = "/etc/mvos/github-app.pem" }
 env = { DEPLOY_ENV = "ci" }
 
   # workflows select a pool with `runs-on: mvos`
