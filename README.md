@@ -23,7 +23,7 @@ ci-gate/gate.sh e2e      # 只跑一個步驟；清單見 gate.sh 開頭與 ci.y
 
 `.github/workflows/update.yml`：每週日 19:43 UTC 或手動執行，檢查 `versions.lock` 的新版本。有新版就：
 
-1. 更新 `versions.lock`；目前版本已發布過的話，版本號加一。
+1. 更新 `versions.lock`；部署包內容有變、而目前版本已發布過時，版本號加一。
 2. 開 PR（分支 `update/versions`），並在上面跑完整 CI-Gate，重建映像與部署包。
 3. 由人確認通過後合併，再推 `v<版本>` tag 發布。**不會自動合併、發布或升級主機。**
 
