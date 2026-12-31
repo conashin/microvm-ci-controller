@@ -300,6 +300,8 @@ check "verdicts: 2 passed, 1 failed" test "$(jq -s '[.[] | select(.repo=="ci/alp
 echo "== nested virtualisation: a job boots Linux in a VM of its own"
 # Only for its own push: run again by a later one, it would count as a second
 # runner of this repository there.
+# Quiet, as every character of the console passes through all the layers: with
+# all its messages this took over 4 minutes on an EPYC 7763. QEMU does not start without KVM.
 cat > /tmp/kvm.yml <<'EOF'
 on:
   push:
@@ -312,8 +314,8 @@ jobs:
       - run: |
           printf 'FROM alpine:3.24\nRUN apk add --no-cache qemu-system-x86_64 linux-virt\n' | docker build -q -t qemu -
           docker run --rm --device /dev/kvm qemu timeout 240 qemu-system-x86_64 -accel kvm -cpu host -m 256 -nographic -no-reboot \
-            -kernel /boot/vmlinuz-virt -append 'console=ttyS0 panic=-1' < /dev/null | tee boot.log
-          grep -q 'Hypervisor detected: KVM' boot.log && grep -q 'Unable to mount root fs' boot.log && printf '@%s@\n' linux-booted
+            -kernel /boot/vmlinuz-virt -append 'console=ttyS0 panic=-1 quiet' < /dev/null | tee boot.log
+          grep -q 'Unable to mount root fs' boot.log && printf '@%s@\n' linux-booted
 EOF
 push beta .gitea/workflows/kvm.yml /tmp/kvm.yml
 wait_for 600 "the job with a VM" done_job beta vm
