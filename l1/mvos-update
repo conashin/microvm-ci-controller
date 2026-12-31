@@ -15,7 +15,9 @@ space_gib=15
 say() { echo "$(date -u +%FT%TZ) $*"; }
 die() { echo "$*" >&2; exit 1; }
 get() { curl -fsSL --retry 3 --connect-timeout 30 "$@"; }
-is_version() { echo "$1" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; }
+is_version() { echo "$1" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?'; }
+# `sort` puts what follows a ~ first: a candidate comes before its release.
+newest() { printf '%s\n' "$@" | sed 's/-rc/~rc/' | sort -V | tail -n1 | sed 's/~rc/-rc/'; }
 installed() { mvos-controller --version | cut -d' ' -f2; }
 
 check() {
@@ -26,7 +28,7 @@ check() {
   latest=$(get --max-time 60 "https://api.github.com/repos/$repo/releases/latest" | jq -r '.tag_name | ltrimstr("v")')
   is_version "$latest" || die "the newest release has an odd version: $latest"
   now=$(installed)
-  if [ "$latest" != "$now" ] && [ "$(printf '%s\n%s\n' "$latest" "$now" | sort -V | tail -n1)" = "$latest" ]; then
+  if [ "$latest" != "$now" ] && [ "$(newest "$latest" "$now")" = "$latest" ]; then
     echo "$latest"
   fi
 }

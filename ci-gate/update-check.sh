@@ -103,5 +103,13 @@ is "nor started twice" no "$(flock -o $dir/lock mvos-update fetch 0.12.0 2>/dev/
 is "and can be finished" "yes yes 0.12.0" "$(try fetch 0.12.0) $(try apply 0.12.0) $(version)"
 is "which forgets the failure before" "" "$(ls $dir/failed $dir/applying 2>/dev/null || true)"
 
+# Candidates are installed by hand; GitHub never calls one the latest release.
+release 0.13.0-rc.2 nothing
+is "a candidate can be installed" "yes yes 0.13.0-rc.2" "$(try fetch 0.13.0-rc.2) $(try apply 0.13.0-rc.2) $(version)"
+release 0.12.0 nothing
+is "it is newer than the release before" "" "$(mvos-update check)"
+release 0.13.0 nothing
+is "and older than its own" 0.13.0 "$(mvos-update check)"
+
 [ $FAILED = 0 ] || { cat /tmp/out; echo "UPDATER CHECK FAILED"; exit 1; }
 echo "updater check passed"
