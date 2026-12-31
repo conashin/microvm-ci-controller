@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.3.0.tar.gz /root/mvos-0.3.0.tar.gz
+pct push 101 mvos-0.3.1.tar.gz /root/mvos-0.3.1.tar.gz
 pct enter 101
 . /etc/profile                    # 在容器裡執行：pct enter 的 PATH 少了 /usr/local/bin；接著照第 2 節安裝
 ```
@@ -54,7 +54,7 @@ pct enter 101
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.3.0.tar.gz && cd mvos-0.3.0
+tar -xzf mvos-0.3.1.tar.gz && cd mvos-0.3.1
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -162,6 +162,9 @@ Guest 是 Ubuntu 24.04，內建 Docker（含 Buildx、Compose）、Node.js 26、
 - `/var/lib/mvos/logs/s<slot>.log`：各 slot 最近一台 VM 的序列埠輸出。
 - **Runner 一啟動就退出**：`/var/log/mvos/controller.log` 會印出 `the runner quit without running a job` 和它最後的輸出；
   該 pool 會逐步退避重試。留下的 offline 註冊由控制器自動刪除。
+- **網路中斷**：不需要重啟控制器（重啟會中斷執行中的 job）。讀不到排隊清單時沿用上次的結果，最多 10 分鐘；待命的 runner 連續離線 5 分鐘就換新。
+  斷線時正在跑 job 的舊註冊會被 GitHub 拒絕刪除（`currently running a job`），等平台判定該 job 結束後自動刪除；想快一點就在平台上取消那個 run。
+  控制器每次查詢要在 30 秒內讀完，連線很慢時先用 `curl -so /dev/null -m 60 -w '%{speed_download}\n' https://api.github.com/meta` 確認速度。
 - `mvos-controller cleanup`：清掉異常中斷留下的 VM 與網路（服務停止時使用）。
 
 ## Guest 環境

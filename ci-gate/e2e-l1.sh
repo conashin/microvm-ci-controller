@@ -108,7 +108,8 @@ t0=$(date +%s)
 RUST_LOG=info mvos-controller --config /etc/mvos/mvos.toml run > /var/log/mvos/controller.log 2>&1 &
 CTL=$!
 diag() {
-  echo "---- controller log"; tail -40 /var/log/mvos/controller.log
+  echo "---- controller log"; tail -n 40 /var/log/mvos/controller.log
+  tail -n 40 /var/log/mvos/controller-2.log 2>/dev/null || true
   for f in /var/lib/mvos/logs/*; do echo "---- $f"; tail -15 "$f"; done
 }
 trap '[ $FAILED = 0 ] || diag' EXIT
@@ -409,6 +410,32 @@ check "the leftover was registered" test -f /tmp/ghost/.runner
 for _ in $(seq 30); do listed >/dev/null || break; sleep 1; done
 check "the controller removed it" sh -c '! curl -sf -H "Authorization: token $GITEA_TOKEN" "$GITEA_URL/api/v1/repos/ci/alpha/actions/runners" | grep -q -- -99-dead00'
 check "and said so" grep -q 'removed its leftover registration' /var/log/mvos/controller.log
+
+echo "== the network fails"
+mine() { api /repos/ci/alpha/actions/runners | jq -r '.runners[]?.name' | sort | xargs; }
+waiting() { api /repos/ci/alpha/actions/runners | jq -e '[.runners[]? | select(.status != "offline" and .busy == false)] | length == 1'; }
+wait_for 120 "a warm runner before that" waiting
+before=$(mine)
+# For the controller, which is killed meanwhile. What it left is unknown to the new one.
+nft add chain inet mvos test '{ type filter hook output priority 0; }'
+nft add rule inet mvos test ip daddr "$GITEA_IP" tcp dport 3000 reject with tcp reset
+kill -KILL $CTL; wait $CTL || true
+RUST_LOG=info mvos-controller --config /etc/mvos/mvos.toml run > /var/log/mvos/controller-2.log 2>&1 &
+CTL=$!
+wait_for 120 "the controller to notice" grep -q 'WARN.*listing runners' /var/log/mvos/controller-2.log
+nft delete chain inet mvos test
+none_of() { for r in $1; do case " $(mine) " in *" $r "*) return 1 ;; esac; done; }
+wait_for 240 "the old registrations to go" none_of "$before"
+pass "registrations from before the outage are removed after it"
+wait_for 120 "a warm runner after the outage" waiting
+# For the runners only.
+lost=$(mine)
+nft insert rule inet mvos forward iifname "fc*" ip daddr "$GITEA_IP" drop
+wait_for 480 "the runner to be given up" grep -q 'offline for too long' /var/log/mvos/controller-2.log
+nft -a list chain inet mvos forward | sed -n "s/.*$GITEA_IP drop # handle //p" | xargs nft delete rule inet mvos forward handle
+wait_for 240 "another runner in its place" waiting
+check "a runner that stays offline is replaced" none_of "$lost"
+cat /var/log/mvos/controller-2.log >> /var/log/mvos/controller.log
 
 echo "== status"
 mvos-controller --config /etc/mvos/mvos.toml status || true
