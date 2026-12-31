@@ -1,7 +1,7 @@
 //! The reconcile loop: compare what the platforms need with what is running.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -9,7 +9,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::net;
-use crate::provider::{self, QueuedJob, Runner};
+use crate::provider::{self, Client, QueuedJob, Runner};
 use crate::runner::{self, Control, RunnerSpec, Shared, Update};
 use crate::scheduler::{self, PoolState};
 use crate::status::{self, State, Status};
@@ -37,7 +37,8 @@ struct Active {
     phase: Phase,
     /// When the current phase began.
     since: Instant,
-    provider_id: Option<u64>,
+    /// Unset while the platform does not know it, and it can have no job.
+    provider_id: Arc<OnceLock<u64>>,
     /// Since when the platform lists it as gone, or not at all.
     offline: Option<Instant>,
     control: watch::Sender<Control>,
@@ -47,7 +48,7 @@ impl Active {
     /// Take in what the platform says about this runner, `None` if it is not listed.
     fn observe(&mut self, seen: Option<&Runner>, now: Instant) {
         if let Some(r) = seen {
-            self.provider_id = Some(r.id);
+            let _ = self.provider_id.set(r.id);
             if r.busy {
                 self.set(Phase::Busy);
             } else if r.online && self.phase == Phase::Starting {
@@ -291,10 +292,11 @@ impl Manager {
         {
             tracing::warn!("allowing the registry mirror: {e:#}");
         }
+        let answers = ask_all(&shared, async |client| (client.runners().await, client.queued_jobs().await)).await;
         let mut queued: Vec<Vec<QueuedJob>> = Vec::new();
-        for (i, client) in shared.clients.iter().enumerate() {
+        for (i, (client, (seen, jobs))) in shared.clients.iter().zip(answers).enumerate() {
             self.errors[i] = None;
-            match client.runners().await {
+            match seen {
                 Ok(seen) => {
                     self.observe(i, &seen);
                     self.delete_orphans(i, &seen).await;
@@ -304,12 +306,11 @@ impl Manager {
                     self.errors[i] = Some(format!("listing runners: {e:#}"));
                 }
             }
-            let answer = client.queued_jobs().await;
-            if let Err(e) = &answer {
+            if let Err(e) = &jobs {
                 tracing::warn!(repo = client.repo, "listing queued jobs: {e:#}");
                 self.errors[i].get_or_insert(format!("listing queued jobs: {e:#}"));
             }
-            queued.push(self.queues[i].update(answer.ok(), Instant::now()));
+            queued.push(self.queues[i].update(jobs.ok(), Instant::now()));
         }
         self.expire().await;
         self.builders_tick(&queued);
@@ -435,6 +436,7 @@ impl Manager {
         let name = format!("mvos-{}-{slot}-{}", shared.host_id, random_hex(3)?);
         let (control, receiver) = watch::channel(Control::default());
         tracing::info!(runner = name, repo = shared.cfg.repos[repo].name, "starting");
+        let provider_id = Arc::new(OnceLock::new());
         self.runners.insert(
             slot,
             Active {
@@ -443,12 +445,12 @@ impl Manager {
                 name: name.clone(),
                 phase: Phase::Starting,
                 since: Instant::now(),
-                provider_id: None,
+                provider_id: provider_id.clone(),
                 offline: None,
                 control,
             },
         );
-        let spec = RunnerSpec { slot, repo, pool, name };
+        let spec = RunnerSpec { slot, repo, pool, name, provider_id };
         tokio::spawn(runner::run(shared, spec, receiver, self.updates_tx.clone()));
         Ok(())
     }
@@ -475,7 +477,7 @@ impl Manager {
 
     async fn stop_runner(&mut self, slot: u32) {
         let Some(a) = self.runners.get_mut(&slot) else { return };
-        if let Some(id) = a.provider_id
+        if let Some(&id) = a.provider_id.get()
             && let Err(e) = self.shared.clients[a.repo].delete_runner(id).await
         {
             tracing::info!(runner = a.name, "not retiring (probably busy): {e:#}");
@@ -552,19 +554,18 @@ impl Manager {
 
     /// Registrations left over from a previous run of this host.
     async fn delete_stale_registrations(&self) {
-        let prefix = format!("mvos-{}-", self.shared.host_id);
-        for client in &self.shared.clients {
-            match client.runners().await {
-                Ok(list) => {
-                    for r in list.into_iter().filter(|r| r.name.starts_with(&prefix)) {
-                        if let Err(e) = client.delete_runner(r.id).await {
-                            tracing::warn!(runner = r.name, "deleting stale registration: {e:#}");
-                        }
+        let prefix = &format!("mvos-{}-", self.shared.host_id);
+        ask_all(&self.shared, async |client| match client.runners().await {
+            Ok(list) => {
+                for r in list.into_iter().filter(|r| r.name.starts_with(prefix)) {
+                    if let Err(e) = client.delete_runner(r.id).await {
+                        tracing::warn!(runner = r.name, "deleting stale registration: {e:#}");
                     }
                 }
-                Err(e) => tracing::warn!(repo = client.repo, "listing runners: {e:#}"),
             }
-        }
+            Err(e) => tracing::warn!(repo = client.repo, "listing runners: {e:#}"),
+        })
+        .await;
     }
 
     async fn stop_all(&mut self) {
@@ -594,6 +595,11 @@ impl Manager {
     }
 }
 
+/// Ask the platforms of all repos at once, so that a slow one does not hold up the others.
+async fn ask_all<T>(shared: &Shared, ask: impl AsyncFn(&Client) -> T) -> Vec<T> {
+    futures_util::future::join_all(shared.clients.iter().map(|c| ask(c))).await
+}
+
 /// This host's runners that the platform lists as gone and that have no VM.
 fn orphans<'a>(seen: &'a [Runner], prefix: &str, live: &[&str]) -> Vec<&'a Runner> {
     seen.iter()
@@ -616,7 +622,7 @@ mod tests {
             name: "r".into(),
             phase: Phase::Starting,
             since: start,
-            provider_id: None,
+            provider_id: Arc::default(),
             offline: None,
             control: watch::channel(Control::default()).0,
         };
@@ -636,6 +642,89 @@ mod tests {
         a.observe(Some(&runner(true, true)), at(0));
         a.observe(Some(&runner(false, true)), at(10));
         assert!(!a.lost(at(9000)));
+    }
+
+    /// A manager for two repos on a platform that answers with `app`.
+    async fn manager(name: &str, app: axum::Router) -> (Manager, std::path::PathBuf) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir = std::env::temp_dir().join(format!("mvos-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let (dir_s, file) = (dir.display(), file.display());
+        let repo = |name: &str| {
+            format!(
+                "[[repo]]\nname = \"alice/{name}\"\nprovider = \"github\"\napi_url = \"{url}\"\ntoken_file = \"{file}\"\n\
+                 [[repo.pool]]\nlabel = \"l\"\nvcpus = 1\nmemory_mib = 1024\ndisk_gib = 4\nmax = 1\n"
+            )
+        };
+        let cfg = crate::config::Config::parse(&format!(
+            "[global]\nstate_dir = \"{dir_s}\"\nkernel = \"{file}\"\nrootfs = \"{file}\"\nfirecracker = \"{file}\"\n{}{}",
+            repo("one"),
+            repo("two")
+        ))
+        .unwrap();
+        let images = crate::images::Images::none(&cfg.global);
+        let clients = cfg.repos.iter().map(|r| Client::new(r).unwrap()).collect();
+        let shared = Arc::new(Shared { cfg, images, clients, store: None, host_id: "h".into() });
+        (Manager::new(shared, 0, watch::channel(News::default()).1), dir)
+    }
+
+    #[tokio::test]
+    async fn a_registered_runner_is_only_stopped_if_the_platform_agrees() {
+        use axum::http::StatusCode;
+        // Runner 1 has just been given a job.
+        let answer = |axum::extract::Path((_, id)): axum::extract::Path<(String, u64)>| async move {
+            if id == 1 { StatusCode::UNPROCESSABLE_ENTITY } else { StatusCode::NO_CONTENT }
+        };
+        let app = axum::Router::new().route("/repos/alice/{repo}/actions/runners/{id}", axum::routing::delete(answer));
+        let (mut m, dir) = manager("stop", app).await;
+        let mut controls = Vec::new();
+        // The platform has listed none of them yet; the third is not even registered.
+        for (slot, id) in [(1, Some(1)), (2, Some(2)), (3, None)] {
+            let (control, receiver) = watch::channel(Control::default());
+            controls.push(receiver);
+            let provider_id: Arc<OnceLock<u64>> = Arc::default();
+            // As the task of the runner does.
+            id.map(|id| provider_id.set(id));
+            m.runners.insert(
+                slot,
+                Active {
+                    repo: 0,
+                    pool: 0,
+                    name: format!("r{slot}"),
+                    phase: Phase::Starting,
+                    since: Instant::now(),
+                    provider_id,
+                    offline: None,
+                    control,
+                },
+            );
+        }
+        for slot in 1..=3 {
+            m.stop_runner(slot).await;
+        }
+        assert_eq!(controls.iter().map(|c| c.borrow().stop).collect::<Vec<_>>(), [false, true, true]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repos_are_asked_at_the_same_time() {
+        // Neither gets an answer before the other has asked.
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let app = axum::Router::new().fallback(move || {
+            let both = both.clone();
+            async move {
+                both.wait().await;
+                axum::Json(serde_json::json!({"total_count": 0, "runners": []}))
+            }
+        });
+        let (m, dir) = manager("parallel", app).await;
+        let asked = ask_all(&m.shared, async |c| c.runners().await.is_ok());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(10), asked).await.unwrap(), [true, true]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,12 +1,13 @@
 [package]
 name = "mvos-controller"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 publish = false
 
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 hex = "0.4"
 hmac = "0.12"
 http-body-util = "0.1"

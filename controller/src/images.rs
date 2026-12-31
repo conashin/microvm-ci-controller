@@ -84,6 +84,12 @@ impl Images {
         Ok(Images { g: g.clone(), fingerprint: hex::encode(hash.finalize()) })
     }
 
+    /// For tests that start no VM.
+    #[cfg(test)]
+    pub fn none(g: &Global) -> Images {
+        Images { g: g.clone(), fingerprint: String::new() }
+    }
+
     pub async fn blank_disk(&self, gib: u32) -> Result<PathBuf> {
         let path = self.g.state_dir.join("images").join(format!("scratch-{gib}g.ext4"));
         if !path.exists() {

@@ -1,15 +1,21 @@
 //! GitHub Actions and Gitea Actions, reduced to what the controller needs.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Method, StatusCode, header};
+use reqwest::header::{self, HeaderMap};
+use reqwest::{Method, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 use crate::config::{ProviderKind, Repo};
+use crate::sys::unix_now;
+
+/// The most pages to read of one list, so that a platform cannot keep us busy.
+const MAX_PAGES: u32 = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Runner {
@@ -85,19 +91,77 @@ pub struct Client {
     pub kind: ProviderKind,
     pub repo: String,
     base: String,
-    token: String,
+    token_file: PathBuf,
+    token: RwLock<String>,
     http: reqwest::Client,
-    /// ETag cache: unchanged GitHub responses do not count against the rate limit.
-    cache: Mutex<HashMap<String, (String, Arc<Value>)>>,
+    cache: Mutex<Cache>,
+    /// The rate limit is used up until then.
+    paused: Mutex<Option<Instant>>,
+}
+
+/// Unchanged GitHub responses do not count against the rate limit.
+#[derive(Default)]
+struct Cache {
+    clock: u64,
+    entries: HashMap<String, Cached>,
+}
+
+struct Cached {
+    etag: String,
+    body: Arc<Value>,
+    used: u64,
+}
+
+impl Cache {
+    const SIZE: usize = 512;
+
+    fn get(&mut self, path: &str) -> Option<(String, Arc<Value>)> {
+        self.clock += 1;
+        let entry = self.entries.get_mut(path)?;
+        entry.used = self.clock;
+        Some((entry.etag.clone(), entry.body.clone()))
+    }
+
+    fn put(&mut self, path: &str, etag: String, body: Arc<Value>) {
+        self.clock += 1;
+        self.entries.insert(path.to_string(), Cached { etag, body, used: self.clock });
+        if self.entries.len() > Self::SIZE
+            && let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(path, _)| path.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+fn read_token(file: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let token = text.trim();
+    ensure!(!token.is_empty(), "{} is empty", file.display());
+    Ok(token.to_string())
+}
+
+/// How long a refusal asks us to wait. `None` if it is about something else than
+/// too many requests, for instance a missing permission.
+fn rate_limit(status: StatusCode, headers: &HeaderMap, body: &str, now: u64) -> Option<Duration> {
+    if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+    let seconds = if let Some(wait) = number("retry-after") {
+        wait
+    } else if number("x-ratelimit-remaining") == Some(0) {
+        number("x-ratelimit-reset").map_or(60, |reset| reset.saturating_sub(now) + 1)
+    } else if status == StatusCode::TOO_MANY_REQUESTS || body.to_lowercase().contains("rate limit") {
+        60
+    } else {
+        return None;
+    };
+    Some(Duration::from_secs(seconds.clamp(1, 3700)))
 }
 
 impl Client {
     pub fn new(repo: &Repo) -> Result<Self> {
-        let token = std::fs::read_to_string(&repo.token_file)
-            .with_context(|| format!("reading {}", repo.token_file.display()))?
-            .trim()
-            .to_string();
-        ensure!(!token.is_empty(), "{} is empty", repo.token_file.display());
+        let token = read_token(&repo.token_file)?;
         let base = match (repo.provider, &repo.api_url) {
             (ProviderKind::Github, url) => url.clone().unwrap_or_else(|| "https://api.github.com".into()),
             (ProviderKind::Gitea, Some(url)) => format!("{}/api/v1", url.trim_end_matches('/')),
@@ -107,71 +171,101 @@ impl Client {
             kind: repo.provider,
             repo: repo.name.clone(),
             base: base.trim_end_matches('/').to_string(),
-            token,
+            token_file: repo.token_file.clone(),
+            token: RwLock::new(token),
             http: reqwest::Client::builder()
                 .user_agent(concat!("mvos-controller/", env!("CARGO_PKG_VERSION")))
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout(Duration::from_secs(30))
                 .build()?,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::default(),
+            paused: Mutex::default(),
         })
     }
 
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+    fn request(&self, method: Method, path: &str, token: &str) -> reqwest::RequestBuilder {
         let url = format!("{}/repos/{}/{path}", self.base, self.repo);
         let req = self.http.request(method, url);
         match self.kind {
             ProviderKind::Github => req
-                .bearer_auth(&self.token)
+                .bearer_auth(token)
                 .header(header::ACCEPT, "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28"),
-            ProviderKind::Gitea => req.header(header::AUTHORIZATION, format!("token {}", self.token)),
+            ProviderKind::Gitea => req.header(header::AUTHORIZATION, format!("token {token}")),
         }
     }
 
-    async fn check(response: reqwest::Response) -> Result<reqwest::Response> {
+    /// The token in the file now, if that is another one than `refused`.
+    fn new_token(&self, refused: &str) -> Option<String> {
+        let token = read_token(&self.token_file).ok().filter(|t| t != refused)?;
+        *self.token.write().unwrap() = token.clone();
+        Some(token)
+    }
+
+    async fn call(&self, method: Method, path: &str, etag: Option<&str>, body: Option<&Value>) -> Result<Response> {
+        let paused = *self.paused.lock().unwrap();
+        if let Some(left) = paused.and_then(|t| t.checked_duration_since(Instant::now())) {
+            bail!("rate limit reached; asking again in {}s", left.as_secs() + 1);
+        }
+        let send = |token: &str| {
+            let mut req = self.request(method.clone(), path, token);
+            if let Some(etag) = etag {
+                req = req.header(header::IF_NONE_MATCH, etag);
+            }
+            if let Some(body) = body {
+                req = req.json(body);
+            }
+            req.send()
+        };
+        let token = self.token.read().unwrap().clone();
+        let response = match send(&token).await {
+            // Typically a kept connection that the other side had closed.
+            Err(e) if method == Method::GET && !e.is_timeout() => send(&token).await?,
+            first => first?,
+        };
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(token) = self.new_token(&token)
+        {
+            tracing::info!(repo = self.repo, "the token was refused; using the new one in its file");
+            return Ok(send(&token).await?);
+        }
+        Ok(response)
+    }
+
+    async fn check(&self, response: Response) -> Result<Response> {
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
         let url = response.url().path().to_string();
+        let headers = response.headers().clone();
         let body: String = response.text().await.unwrap_or_default().chars().take(300).collect();
+        if let Some(wait) = rate_limit(status, &headers, &body, unix_now()) {
+            *self.paused.lock().unwrap() = Some(Instant::now() + wait);
+            bail!("{url}: rate limit reached; asking again in {}s", wait.as_secs());
+        }
         bail!("{url}: {status} {body}")
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let cached = self.cache.lock().await.get(path).cloned();
-        let send = || {
-            let mut req = self.request(Method::GET, path);
-            if let Some((etag, _)) = &cached {
-                req = req.header(header::IF_NONE_MATCH, etag);
-            }
-            req.send()
-        };
-        let response = match send().await {
-            // Typically a kept connection that the other side had closed.
-            Err(e) if !e.is_timeout() => send().await?,
-            first => first?,
-        };
+        let cached = self.cache.lock().unwrap().get(path);
+        let etag = cached.as_ref().map(|(etag, _)| etag.as_str());
+        let response = self.call(Method::GET, path, etag, None).await?;
         if response.status() == StatusCode::NOT_MODIFIED {
             let (_, body) = cached.context("304 without a cached body")?;
             return Ok(serde_json::from_value((*body).clone())?);
         }
-        let response = Self::check(response).await?;
+        let response = self.check(response).await?;
         let etag = response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
         let body: Value = response.json().await?;
         if let Some(etag) = etag {
-            let mut cache = self.cache.lock().await;
-            if cache.len() > 512 {
-                cache.clear();
-            }
-            cache.insert(path.to_string(), (etag, Arc::new(body.clone())));
+            self.cache.lock().unwrap().put(path, etag, Arc::new(body.clone()));
         }
         serde_json::from_value(body).with_context(|| format!("unexpected response from {path}"))
     }
 
     pub async fn runners(&self) -> Result<Vec<Runner>> {
         let mut all = Vec::new();
-        for page in 1..=20 {
+        for page in 1..=MAX_PAGES {
             let list: RunnerList = self.get(&format!("actions/runners?per_page=100&page={page}")).await?;
             let got = list.runners.len();
             all.extend(list.runners.into_iter().map(|r| Runner {
@@ -198,57 +292,85 @@ impl Client {
     }
 
     async fn gitea_working_runners(&self) -> Result<HashSet<u64>> {
-        let mut ids = HashSet::new();
-        for page in 1..=20 {
-            let path = format!("actions/jobs?status=in_progress&limit=50&page={page}");
-            let jobs = self.get::<JobList>(&path).await?.jobs.unwrap_or_default();
-            ids.extend(jobs.iter().filter_map(|j| j.runner_id));
-            if jobs.len() < 50 {
+        let jobs = self.jobs("actions/jobs?status=in_progress&limit=50", 50).await?;
+        Ok(jobs.iter().filter_map(|j| j.runner_id).collect())
+    }
+
+    /// All pages of a list of jobs. `path` asks for `size` of them per page.
+    async fn jobs(&self, path: &str, size: usize) -> Result<Vec<RawJob>> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let jobs = self.get::<JobList>(&format!("{path}&page={page}")).await?.jobs.unwrap_or_default();
+            let got = jobs.len();
+            all.extend(jobs);
+            if got < size {
                 break;
             }
         }
+        Ok(all)
+    }
+
+    async fn github_run_jobs(&self, run: &str) -> Result<Vec<RawJob>> {
+        self.jobs(&format!("actions/runs/{run}/jobs?filter=latest&per_page=100"), 100).await
+    }
+
+    /// The runs that can have jobs waiting. One in progress can, too.
+    async fn github_open_runs(&self) -> Result<Vec<u64>> {
+        let mut ids = Vec::new();
+        for state in ["queued", "in_progress"] {
+            for page in 1..=MAX_PAGES {
+                let path = format!("actions/runs?status={state}&per_page=50&page={page}");
+                let runs = self.get::<RunList>(&path).await?.workflow_runs;
+                ids.extend(runs.iter().map(|r| r.id));
+                if runs.len() < 50 {
+                    break;
+                }
+            }
+        }
+        // A run can change its state or page while we read.
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
         Ok(ids)
     }
 
     pub async fn queued_jobs(&self) -> Result<Vec<QueuedJob>> {
-        let mut jobs = Vec::new();
-        match self.kind {
-            ProviderKind::Gitea => {
-                let list: JobList = self.get("actions/jobs?status=queued&limit=50").await?;
-                jobs.extend(list.jobs.unwrap_or_default());
-            }
+        let jobs = match self.kind {
+            ProviderKind::Gitea => self.jobs("actions/jobs?status=queued&limit=50", 50).await?,
             ProviderKind::Github => {
-                // A run already in progress can still have jobs waiting for a runner.
-                for state in ["queued", "in_progress"] {
-                    let runs: RunList = self.get(&format!("actions/runs?status={state}&per_page=50")).await?;
-                    for run in runs.workflow_runs {
-                        let list: JobList =
-                            self.get(&format!("actions/runs/{}/jobs?filter=latest&per_page=100", run.id)).await?;
-                        jobs.extend(list.jobs.unwrap_or_default());
-                    }
+                let mut jobs = Vec::new();
+                for run in self.github_open_runs().await? {
+                    jobs.extend(self.github_run_jobs(&run.to_string()).await?);
                 }
+                jobs
             }
-        }
+        };
         Ok(jobs
             .into_iter()
-            .filter(|j| matches!(j.status.as_str(), "queued" | "waiting" | "pending"))
+            // Others wait for an approval or for another job, not for a runner.
+            .filter(|j| j.status == "queued")
             .map(|j| QueuedJob { labels: j.labels.unwrap_or_default() })
             .collect())
     }
 
-    /// Create a single-use runner for `pool` and return what the guest needs.
+    /// Create a single-use runner for `pool`. Returns what the guest needs, and
+    /// the id by which the platform knows the runner.
     pub async fn register(
         &self,
         name: &str,
         pool: &str,
         gitea_runner: &std::path::Path,
         work: &std::path::Path,
-    ) -> Result<Credential> {
+    ) -> Result<(Credential, u64)> {
         match self.kind {
             ProviderKind::Github => {
                 #[derive(Deserialize)]
                 struct Jit {
                     encoded_jit_config: String,
+                    runner: JitRunner,
+                }
+                #[derive(Deserialize)]
+                struct JitRunner {
+                    id: u64,
                 }
                 let body = json!({
                     "name": name,
@@ -256,18 +378,17 @@ impl Client {
                     "labels": ["self-hosted", "linux", "x64", pool],
                     "work_folder": "_work",
                 });
-                let response =
-                    self.request(Method::POST, "actions/runners/generate-jitconfig").json(&body).send().await?;
-                let jit: Jit = Self::check(response).await?.json().await?;
-                Ok(Credential::GithubJit(jit.encoded_jit_config))
+                let response = self.call(Method::POST, "actions/runners/generate-jitconfig", None, Some(&body)).await?;
+                let jit: Jit = self.check(response).await?.json().await?;
+                Ok((Credential::GithubJit(jit.encoded_jit_config), jit.runner.id))
             }
             ProviderKind::Gitea => {
                 #[derive(Deserialize)]
                 struct Token {
                     token: String,
                 }
-                let response = self.request(Method::POST, "actions/runners/registration-token").send().await?;
-                let token: Token = Self::check(response).await?.json().await?;
+                let response = self.call(Method::POST, "actions/runners/registration-token", None, None).await?;
+                let token: Token = self.check(response).await?.json().await?;
                 // Registration happens on the host: the registration token is
                 // reusable and must never reach a guest.
                 tokio::fs::create_dir_all(work).await?;
@@ -289,18 +410,20 @@ impl Client {
                     "gitea-runner register failed: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
-                Ok(Credential::Gitea { runner_file: file.context("gitea-runner wrote no .runner file")? })
+                let runner_file = file.context("gitea-runner wrote no .runner file")?;
+                let id = gitea_id(&runner_file)?;
+                Ok((Credential::Gitea { runner_file }, id))
             }
         }
     }
 
     /// Remove a runner registration. Fails if the platform says it is busy.
     pub async fn delete_runner(&self, id: u64) -> Result<()> {
-        let response = self.request(Method::DELETE, &format!("actions/runners/{id}")).send().await?;
+        let response = self.call(Method::DELETE, &format!("actions/runners/{id}"), None, None).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        Self::check(response).await?;
+        self.check(response).await?;
         Ok(())
     }
 
@@ -316,7 +439,7 @@ impl Client {
             Credential::Gitea { runner_file } => {
                 // Gitea deletes an ephemeral runner after its job, so the job no
                 // longer names it. The numeric id stays.
-                let id = serde_json::from_str::<Value>(runner_file)?["id"].as_u64().context(".runner has no id")?;
+                let id = gitea_id(runner_file)?;
                 for page in 1..=4 {
                     let path = format!("actions/jobs?limit=50&sort=id&order=desc&page={page}");
                     let jobs = self.get::<JobList>(&path).await?.jobs.unwrap_or_default();
@@ -335,12 +458,15 @@ impl Client {
                 let Some(id) = run_id.filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_digit())) else {
                     return Ok(None);
                 };
-                let list: JobList = self.get(&format!("actions/runs/{id}/jobs?filter=latest&per_page=100")).await?;
-                let job = list.jobs.unwrap_or_default().into_iter().find(|j| j.runner_name.as_deref() == Some(runner));
-                Ok(job.as_ref().and_then(found))
+                let jobs = self.github_run_jobs(id).await?;
+                Ok(jobs.iter().find(|j| j.runner_name.as_deref() == Some(runner)).and_then(found))
             }
         }
     }
+}
+
+fn gitea_id(runner_file: &str) -> Result<u64> {
+    serde_json::from_str::<Value>(runner_file)?["id"].as_u64().context(".runner has no id")
 }
 
 #[cfg(test)]
@@ -395,7 +521,7 @@ mod tests {
                 "/repos/alice/app/actions/runners/generate-jitconfig",
                 post(|Json(b): Json<Value>| async move {
                     assert_eq!(b["labels"][3], "mvos");
-                    (StatusCode::CREATED, Json(json!({"encoded_jit_config": "abc"})))
+                    (StatusCode::CREATED, Json(json!({"encoded_jit_config": "abc", "runner": {"id": 23}})))
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -423,15 +549,157 @@ mod tests {
         );
         // Twice: the second round is answered from the ETag cache.
         for _ in 0..2 {
-            assert_eq!(client.queued_jobs().await.unwrap().len(), 2);
+            assert_eq!(client.queued_jobs().await.unwrap().len(), 1);
         }
         let jit = Credential::GithubJit(String::new());
         assert_eq!(client.job_conclusion("r1", &jit, Some("5")).await.unwrap().as_deref(), Some("success"));
         assert_eq!(client.job_conclusion("other", &jit, Some("5")).await.unwrap(), None);
         assert_eq!(client.job_conclusion("r1", &jit, Some("5/../../x")).await.unwrap(), None);
         let cred = client.register("n", "mvos", "x".as_ref(), "y".as_ref()).await.unwrap();
-        assert!(matches!(cred, Credential::GithubJit(s) if s == "abc"));
+        assert!(matches!(cred, (Credential::GithubJit(s), 23) if s == "abc"));
         std::fs::remove_file(token).unwrap();
+    }
+
+    /// A GitHub client for `app`, and the file with its token, `old`.
+    async fn github_client(name: &str, app: Router) -> (Client, PathBuf) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let token_file = std::env::temp_dir().join(format!("mvos-{name}-{}", std::process::id()));
+        std::fs::write(&token_file, "old").unwrap();
+        let repo = Repo {
+            name: "alice/app".into(),
+            provider: ProviderKind::Github,
+            api_url: Some(url),
+            token_file: token_file.clone(),
+            env: Default::default(),
+            pools: vec![],
+        };
+        (Client::new(&repo).unwrap(), token_file)
+    }
+
+    #[tokio::test]
+    async fn takes_a_new_token_from_the_file_once_the_old_one_is_refused() {
+        let app = Router::new().route(
+            "/repos/alice/app/actions/runners",
+            get(|headers: HeaderMap| async move {
+                if headers["authorization"] != "Bearer new" {
+                    return Err((StatusCode::UNAUTHORIZED, "Bad credentials"));
+                }
+                Ok(Json(json!({"total_count": 0, "runners": []})))
+            }),
+        );
+        let (client, file) = github_client("rotate", app).await;
+        let error = client.runners().await.unwrap_err().to_string();
+        assert!(error.contains("401"), "{error}");
+        // Half written files are not taken for a token.
+        std::fs::write(&file, "").unwrap();
+        assert!(client.runners().await.is_err());
+        std::fs::write(&file, "new\n").unwrap();
+        assert!(client.runners().await.unwrap().is_empty());
+        // And stays with it.
+        std::fs::remove_file(file).unwrap();
+        assert!(client.runners().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn asks_nothing_more_while_the_rate_limit_is_used_up() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        let app = Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { (StatusCode::FORBIDDEN, [("retry-after", "90")], "slow down") }
+        });
+        let (client, file) = github_client("limit", app).await;
+        for _ in 0..3 {
+            let error = client.runners().await.unwrap_err().to_string();
+            assert!(error.contains("rate limit reached; asking again in 90s"), "{error}");
+            assert!(client.delete_runner(1).await.is_err());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // Once the time is over, it does.
+        *client.paused.lock().unwrap() = Some(Instant::now());
+        assert!(client.runners().await.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn tells_a_rate_limit_from_a_missing_permission() {
+        let wait = |status, headers: &[(&'static str, &str)], body| {
+            let headers =
+                headers.iter().map(|(k, v)| (header::HeaderName::from_static(k), v.parse().unwrap())).collect();
+            rate_limit(status, &headers, body, 1000).map(|d| d.as_secs())
+        };
+        let (no, many) = (StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(wait(no, &[("x-ratelimit-remaining", "4000")], "Resource not accessible"), None);
+        assert_eq!(wait(StatusCode::NOT_FOUND, &[("retry-after", "5")], ""), None);
+        assert_eq!(wait(no, &[("retry-after", "5"), ("x-ratelimit-remaining", "0")], ""), Some(5));
+        assert_eq!(wait(no, &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1300")], ""), Some(301));
+        // Our clock may be ahead, or the answer nonsense.
+        assert_eq!(wait(no, &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "900")], ""), Some(1));
+        assert_eq!(wait(many, &[("retry-after", "999999")], ""), Some(3700));
+        assert_eq!(wait(no, &[], "You have exceeded a secondary rate limit"), Some(60));
+        assert_eq!(wait(many, &[], ""), Some(60));
+    }
+
+    #[tokio::test]
+    async fn finds_every_job_that_waits_for_a_runner() {
+        use axum::extract::Query;
+        type Args = Query<HashMap<String, String>>;
+        fn page<T: Clone>(all: &[T], args: &HashMap<String, String>) -> Vec<T> {
+            let n = |k: &str| args[k].parse::<usize>().unwrap();
+            all.iter().skip((n("page") - 1) * n("per_page")).take(n("per_page")).cloned().collect()
+        }
+        let app = Router::new()
+            .route(
+                "/repos/alice/app/actions/runs",
+                get(|Query(args): Args| async move {
+                    // Run 60 is listed with both states, as if it had just changed.
+                    let ids = if args["status"] == "queued" { 1..=60 } else { 60..=61 };
+                    let runs: Vec<Value> = ids.map(|id| json!({"id": id})).collect();
+                    Json(json!({"workflow_runs": page(&runs, &args)}))
+                }),
+            )
+            .route(
+                "/repos/alice/app/actions/runs/{id}/jobs",
+                get(|Path(id): Path<u64>, Query(args): Args| async move {
+                    let job =
+                        |status: &str, name: &str| json!({"status": status, "labels": ["mvos"], "runner_name": name});
+                    let jobs = match id {
+                        // The first page of a large matrix is done.
+                        61 => {
+                            let mut jobs = vec![job("completed", "r"); 100];
+                            jobs.push(job("queued", ""));
+                            jobs.push(json!({"status": "completed", "conclusion": "failure", "runner_name": "last"}));
+                            jobs
+                        }
+                        // For an approval, and for a concurrency group.
+                        1 => vec![job("waiting", ""), job("pending", "")],
+                        _ => vec![job("queued", "")],
+                    };
+                    Json(json!({"jobs": page(&jobs, &args)}))
+                }),
+            );
+        let (client, file) = github_client("pages", app).await;
+        assert_eq!(client.queued_jobs().await.unwrap().len(), 60);
+        let jit = Credential::GithubJit(String::new());
+        assert_eq!(client.job_conclusion("last", &jit, Some("61")).await.unwrap().as_deref(), Some("failure"));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn the_cache_forgets_what_was_not_used_for_longest() {
+        let mut cache = Cache::default();
+        for i in 0..Cache::SIZE {
+            cache.put(&i.to_string(), "e".into(), Arc::new(Value::Null));
+        }
+        assert!(cache.get("0").is_some());
+        cache.put("new", "e".into(), Arc::new(Value::Null));
+        assert!(cache.get("0").is_some() && cache.get("new").is_some());
+        assert!(cache.get("1").is_none());
+        assert_eq!(cache.entries.len(), Cache::SIZE);
     }
 
     /// A Gitea client for `app`, and the directory holding its token.

@@ -797,10 +797,11 @@ dependencies = [
 
 [[package]]
 name = "mvos-controller"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "axum",
+ "futures-util",
  "hex",
  "hmac",
  "http-body-util",
