@@ -40,6 +40,8 @@ jobs:
         run: ./ci-gate/gate.sh baseline
       - name: Firewall rules
         run: ./ci-gate/gate.sh firewall
+      - name: Updates of a host
+        run: ./ci-gate/gate.sh updater
 
   # The bundle that everything below tests. Not proven yet, and named so.
   build:
@@ -128,10 +130,49 @@ jobs:
           overwrite: true
           retention-days: 7
 
+  # What `mvos-update` verifies on a host: that this workflow made the bundle, and
+  # for which tag. Signed without a key, by the identity GitHub vouches for, and
+  # recorded in the public log of sigstore.dev.
+  sign:
+    needs: bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Get the bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh run download "$GITHUB_RUN_ID" --name mvos-bundle
+      - name: Sign it, and verify that as a host does
+        run: |
+          file=$(basename mvos-*.tar.gz)
+          docker run --rm -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            -v "$PWD":/w -w /w alpine:3.24 sh -ec "
+              apk add -q cosign
+              cosign sign-blob --yes --bundle $file.sigstore.json $file
+              chmod 644 $file.sigstore.json"
+          for v in 3.24 3.25; do
+            docker run --rm -v "$PWD":/w:ro -w /w alpine:$v sh -ec "
+              apk add -q cosign
+              cosign verify-blob --bundle $file.sigstore.json \
+                --certificate-identity '$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF' \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com $file"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mvos-signature
+          path: mvos-*.sigstore.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   # Separate, so nothing the build downloads ever runs next to a write token.
   release:
     if: github.ref_type == 'tag'
-    needs: bundle
+    needs: sign
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -144,4 +185,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh run download "$GITHUB_RUN_ID" --name mvos-bundle
+          gh run download "$GITHUB_RUN_ID" --name mvos-signature
           gh release create "$GITHUB_REF_NAME" mvos-*.tar.gz* --verify-tag --generate-notes

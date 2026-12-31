@@ -62,7 +62,7 @@ wait_for() { # seconds, description, command...
   done
 }
 diag() {
-  echo "---- controller log"; vm 'tail -40 /var/log/mvos/controller.log; rc-status -a; ls /var/lib/mvos/logs; for f in /var/lib/mvos/logs/*; do echo "-- $f"; tail -8 $f; done' || console
+  echo "---- controller log"; vm 'tail -40 /var/log/mvos/controller.log; tail -60 /var/log/mvos/update.log 2>/dev/null; rc-status -a; ls /var/lib/mvos/logs; for f in /var/lib/mvos/logs/*; do echo "-- $f"; tail -8 $f; done' || console
   job_logs
 }
 job_logs() {
@@ -146,7 +146,9 @@ idle() { api /repos/ci/app/actions/runners | jq -e '[.runners[]? | select(.statu
 verdicts() { vm 'cat /var/lib/mvos/results.jsonl 2>/dev/null' | jq -s 'map(select(.passed and .artifacts_promoted)) | length'; }
 workflow() { # number
   cat > wf.yml <<EOF
-on: [push]
+on:
+  push:
+    paths: [.gitea/workflows/w$1.yml] # or each push would run the ones before again
 jobs:
   j$1:
     runs-on: mvos
@@ -200,6 +202,73 @@ wait_for 700 "a warm runner after the upgrade" idle
 workflow 3
 wait_for 900 "the third job to pass the gate" passed_jobs 3
 pass "job passes after an upgrade"
+if [ -n "$lxc" ]; then
+  echo "== automatic updates: a release that works, then one that does not"
+  # Copies of this bundle with other version numbers. Only GitHub and the
+  # signature are stand-ins; ci.yml checks a real one in its sign job.
+  vm 'cat > /root/releases.sh' <<'EOF'
+set -eu
+old=$(mvos-controller --version | cut -d' ' -f2)
+mkdir -p /srv/www
+cat > /usr/local/bin/curl <<'EOS'
+#!/bin/sh
+for u in "$@"; do :; done
+case $u in
+  https://api.github.com/repos/conashin/*/releases/latest) exec cat /srv/www/latest ;;
+  https://github.com/conashin/*/releases/download/*) ;;
+  *) exec /usr/bin/curl "$@" ;;
+esac
+while [ "$1" != -o ]; do shift; done
+exec cp "/srv/www/${u##*/}" "$2"
+EOS
+printf '#!/bin/sh\n[ "$1" = verify-blob ]\n' > /usr/local/bin/cosign
+chmod +x /usr/local/bin/curl /usr/local/bin/cosign
+mv /root/bundle.tar.gz "/srv/www/mvos-$old.tar.gz"
+touch "/srv/www/mvos-$old.tar.gz.sigstore.json"
+cd /root
+mv "mvos-$old" bundle
+for patch in 8 9; do
+  v=${old%.*}.$patch
+  [ ${#v} = ${#old} ] || { echo "$v has to be as long as $old" >&2; exit 1; }
+  sed "s/$old/$v/g" bundle/bin/mvos-controller > controller
+  cp -al bundle "mvos-$v"
+  rm "mvos-$v/bin/mvos-controller"
+  install controller "mvos-$v/bin/mvos-controller"
+  # Without a kernel nothing boots, so its selftest fails.
+  [ $patch = 8 ] || { rm "mvos-$v/images/vmlinux"; echo broken > "mvos-$v/images/vmlinux"; }
+  (cd "mvos-$v" && awk '{print $2}' SHA256SUMS | xargs sha256sum > sums && mv sums SHA256SUMS)
+  tar -cf - "mvos-$v" | gzip -1 > "/srv/www/mvos-$v.tar.gz"
+  touch "/srv/www/mvos-$v.tar.gz.sigstore.json"
+  rm -rf "mvos-$v"
+done
+EOF
+  vm 'sh /root/releases.sh'
+  release() { vm "echo '{\"tag_name\": \"v$1\"}' > /srv/www/latest; rc-service mvos-controller restart"; }
+  running() { vm "mvos-controller status | grep -q '^mvos-controller $1: running'"; }
+  base=$(vm 'mvos-controller --version' | cut -d' ' -f2)
+  good=${base%.*}.8
+  bad=${base%.*}.9
+  vm 'printf "[update]\ninstall = true\nidle_minutes = 0\n" >> /etc/mvos/mvos.toml'
+  release "$good"
+  wait_for 900 "the update to $good" running "$good"
+  pass "updated to $good by itself"
+  wait_for 700 "a warm runner after the update" idle
+  workflow 4
+  wait_for 900 "the fourth job to pass the gate" passed_jobs 4
+  pass "job passes after the update"
+  release "$bad"
+  wait_for 900 "the failure of $bad" vm "grep '^$bad its selftest failed' /var/lib/mvos/update/failed"
+  wait_for 900 "the return to $good" running "$good"
+  pass "went back from $bad, which does not work, to $good"
+  wait_for 700 "a warm runner after going back" idle
+  workflow 5
+  wait_for 900 "the fifth job to pass the gate" passed_jobs 5
+  pass "job passes after going back"
+  wait_for 60 "status to tell about it" vm "mvos-controller status | grep '^update: $bad was tried'"
+  vm 'mvos-controller status; ls /var/lib/mvos/update /var/lib/mvos/snapshots; grep Z /var/log/mvos/update.log' || true
+fi
+
+# Last: this empties the file that the jobs are counted in.
 check "logs are rotated and the services keep running" vm 'logrotate -f /etc/logrotate.conf &&
   ls /var/log/mvos/controller.log-* /var/lib/mvos/results.jsonl-* && rc-service crond status && mvos-controller status'
 

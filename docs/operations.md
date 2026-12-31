@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.2.1.tar.gz /root/mvos-0.2.1.tar.gz
+pct push 101 mvos-0.3.0.tar.gz /root/mvos-0.3.0.tar.gz
 pct enter 101
 . /etc/profile                    # 在容器裡執行：pct enter 的 PATH 少了 /usr/local/bin；接著照第 2 節安裝
 ```
@@ -54,7 +54,7 @@ pct enter 101
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.2.1.tar.gz && cd mvos-0.2.1
+tar -xzf mvos-0.3.0.tar.gz && cd mvos-0.3.0
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -172,4 +172,28 @@ AppArmor 是關閉的。要更新 kernel：改 `versions.lock` 的三個 `kernel
 ## 6. 升級
 
 GitHub 會拒絕太舊的 runner，**至少每 30 天**更新一次：用自動更新的 PR（見 repo 的 `README.md`），或執行 `deploy/update.sh actions-runner` 後重跑 `ci-gate/gate.sh`。新版發布後，在 L1 上解開部署包再跑一次 `install.sh`（會停止控制器、更新、再啟動；執行中的 job 會中斷，設定檔保留）。
-rootfs、kernel、Firecracker 或 CPU（例如改了 VM 的 CPU type 或 flags）改變後，控制器啟動時會自動重新 bake。舊快照留在 `/var/lib/mvos/snapshots/`，可直接刪除。
+rootfs、kernel、Firecracker 或 CPU（例如改了 VM 的 CPU type 或 flags）改變後，控制器啟動時會自動重新 bake，並刪除不再使用的舊快照。
+
+### 自動更新
+
+預設關閉。在 `mvos.toml` 加上：
+
+```toml
+[update]
+install = false        # false：只通知；true：自動安裝
+# check_hours = 24     # 多久查一次
+# idle_minutes = 5     # 連續多久沒有 job 才安裝
+# max_wait_hours = 72  # 等超過這麼久，就不再接新 job
+```
+
+- `install = false`：有新版時，`mvos-controller status` 會顯示 `update: <版本> is available`。
+- `install = true`：
+  1. 背景下載新版與目前的版本，並驗證簽章，不影響執行中的 job。
+  2. 所有 repo 連續 `idle_minutes` 分鐘沒有執行中或排隊的 job 時，停止控制器並安裝；這段時間進來的 job 會在平台上排隊。
+  3. 跑 `selftest` 並確認控制器能啟動，才恢復接 job；否則退回原本的版本，這一版不再重試。
+- 一直沒有空檔時，超過 `max_wait_hours` 就不再接新 job，等執行中的跑完再安裝，**不會中斷 job**。
+- 紀錄在 `/var/log/mvos/update.log`，失敗原因也會顯示在 `status`。要重試失敗的版本：刪除 `/var/lib/mvos/update/failed`，再重新啟動控制器。
+- 手動更新：依序執行 `mvos-update check`、`mvos-update fetch <版本>`、`mvos-update apply <版本>`。`apply` 會中斷執行中的 job。
+- `/var/lib/mvos` 需有 15 GiB 可用空間。第一次會從 Alpine 的 community 套件庫安裝 `cosign`。
+
+開啟前請先考慮：這等於讓這個 repo 的發布流程以 root 在主機上執行程式。簽章只證明部署包出自這個 repo 對應 tag 的 CI；能推 tag 的 GitHub 帳號若被盜，仍擋不住。退回只還原程式與映像，不還原資料。

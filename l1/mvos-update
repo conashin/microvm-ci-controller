@@ -1,0 +1,133 @@
+#!/bin/sh
+# Bring this host to the newest release. mvos-controller runs it, if mvos.toml
+# has an [update] section; it can be run by hand too.
+#   mvos-update check           print the newest release if it is not installed
+#   mvos-update fetch VERSION   download and verify it, and the installed one
+#   mvos-update apply VERSION   install and test it; go back if it does not work
+# `apply` stops the controller and with it running jobs.
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME="${HOME:-/root}"
+repo=conashin/microvm-ci-controller
+dir=${MVOS_STATE_DIR:-/var/lib/mvos}/update
+# About three times what one release takes, unpacked.
+space_gib=15
+say() { echo "$(date -u +%FT%TZ) $*"; }
+die() { echo "$*" >&2; exit 1; }
+get() { curl -fsSL --retry 3 --connect-timeout 30 "$@"; }
+is_version() { echo "$1" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; }
+installed() { mvos-controller --version | cut -d' ' -f2; }
+
+check() {
+  # The controller that an update has just started asks too: wait for the outcome.
+  flock "$dir/lock" true
+  # One that a power cut interrupted has to be finished.
+  if [ -f "$dir/applying" ]; then cut -d' ' -f1 "$dir/applying"; return; fi
+  latest=$(get --max-time 60 "https://api.github.com/repos/$repo/releases/latest" | jq -r '.tag_name | ltrimstr("v")')
+  is_version "$latest" || die "the newest release has an odd version: $latest"
+  now=$(installed)
+  if [ "$latest" != "$now" ] && [ "$(printf '%s\n%s\n' "$latest" "$now" | sort -V | tail -n1)" = "$latest" ]; then
+    echo "$latest"
+  fi
+}
+
+# Unpacked releases are kept in $dir/VERSION, but only complete and verified ones.
+fetch() {
+  [ ! -d "$dir/$1" ] || return 0
+  free=$(df -kP "$dir" | awk 'END {print int($4 / 1048576)}')
+  [ "$free" -ge $space_gib ] || die "an update needs $space_gib GiB in $dir, there are only $free"
+  command -v cosign >/dev/null || apk add -q cosign || die "cannot install cosign, which verifies releases"
+  tmp=$dir/tmp
+  rm -rf "$tmp"
+  mkdir "$tmp"
+  file=mvos-$1.tar.gz
+  for f in "$file" "$file.sigstore.json"; do
+    get --max-time 3600 -o "$tmp/$f" "https://github.com/$repo/releases/download/v$1/$f" || die "cannot download $f"
+  done
+  # Made by this repository's release job for this very tag, not just uploaded.
+  cosign verify-blob --bundle "$tmp/$file.sigstore.json" \
+    --certificate-identity "https://github.com/$repo/.github/workflows/ci.yml@refs/tags/v$1" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com "$tmp/$file" >&2 ||
+    die "$file is not signed by the release job of $repo"
+  tar -C "$tmp" -xzf "$tmp/$file"
+  (cd "$tmp/mvos-$1" && sha256sum -c SHA256SUMS >/dev/null) || die "$file is damaged"
+  sync
+  mv "$tmp/mvos-$1" "$dir/$1"
+  rm -rf "$tmp"
+}
+
+install_release() {
+  admin=$(sed -n 's/^define ADMIN4 = //p' /etc/mvos/nft-vars.nft)
+  wan=$(sed -n 's/^define WAN = "\(.*\)"$/\1/p' /etc/mvos/nft-vars.nft)
+  (unset NESTED; ADMIN_CIDR=$admin WAN=$wan "$dir/$1/l1/install.sh")
+}
+
+# Until it takes jobs: the first start of a release prepares its snapshots.
+runs() {
+  rc-service mvos-controller start || return 1
+  end=$(($(date +%s) + 1200))
+  until mvos-controller status 2>/dev/null | grep -q "^mvos-controller $1: running"; do
+    [ "$(date +%s)" -lt $end ] || return 1
+    sleep 3
+  done
+}
+
+apply() {
+  old=$(installed)
+  # After a power cut, what is installed may be neither.
+  [ ! -f "$dir/applying" ] || old=$(cut -d' ' -f2 "$dir/applying")
+  for v in "$1" "$old"; do [ -d "$dir/$v" ] || die "$v has not been fetched"; done
+  say "updating $old to $1"
+  echo "$1 $old" > "$dir/applying"
+  sync
+  rc-service mvos-controller stop || true
+  problem=
+  if ! install_release "$1"; then problem="its installer failed"
+  elif ! mvos-controller check-config; then problem="it does not accept mvos.toml"
+  elif ! mvos-controller selftest; then problem="its selftest failed"
+  elif ! runs "$1"; then problem="the controller did not start"
+  fi
+  if [ -z "$problem" ]; then
+    rm -f "$dir/applying" "$dir/failed"
+    # This one is what the next update goes back to.
+    for d in "$dir"/[0-9]*; do [ "$d" = "$dir/$1" ] || rm -rf "$d"; done
+    say "updated to $1"
+    return
+  fi
+  say "$1 does not work: $problem; going back to $old"
+  echo "$1 $problem" > "$dir/failed"
+  rc-service mvos-controller stop || true
+  if install_release "$old" && runs "$old"; then
+    rm -rf "$dir/applying" "${dir:?}/$1"
+    say "back at $old"
+  else
+    rm -f "$dir/applying"
+    say "$old does not start either: this host needs a person"
+  fi
+  exit 1
+}
+
+[ "$(id -u)" = 0 ] || die "run as root"
+command=${1:-}
+case $command in
+  check) ;;
+  fetch | apply) is_version "${2:-}" || die "usage: mvos-update $command VERSION" ;;
+  *) die "usage: mvos-update check | fetch VERSION | apply VERSION" ;;
+esac
+install -d -m 0700 "$dir"
+[ "$command" != check ] || { check; exit; }
+if [ -z "${MVOS_UPDATE_LOCKED:-}" ]; then
+  # -o: the controller started below must not inherit the lock.
+  code=0
+  MVOS_UPDATE_LOCKED=1 flock -n -E 75 -o "$dir/lock" "$0" "$@" || code=$?
+  [ $code != 75 ] || die "another update is under way"
+  exit $code
+fi
+unset MVOS_UPDATE_LOCKED
+if [ "$command" = fetch ]; then
+  fetch "$2"
+  # What is installed too, to be able to go back.
+  if [ -f "$dir/applying" ]; then fetch "$(cut -d' ' -f2 "$dir/applying")"; else fetch "$(installed)"; fi
+else
+  apply "$2"
+fi

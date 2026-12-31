@@ -99,6 +99,18 @@ impl Images {
         self.g.state_dir.join("snapshots").join(&hex::encode(key)[..16])
     }
 
+    /// Delete snapshots of other releases, other hardware or pools that are gone.
+    pub async fn remove_other_snapshots(&self, used: &[PathBuf]) -> Result<()> {
+        let mut entries = tokio::fs::read_dir(self.g.state_dir.join("snapshots")).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if !used.contains(&entry.path()) {
+                tracing::info!("removing unused snapshot {}", entry.path().display());
+                vm::remove_dir(&entry.path()).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Cold boot one VM to the point where the guest agent waits for its
     /// metadata, and snapshot it. No credential exists at that point.
     pub async fn bake(&self, flavor: Flavor, slot: u32) -> Result<()> {

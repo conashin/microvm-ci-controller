@@ -14,6 +14,7 @@ use crate::runner::{self, Control, RunnerSpec, Shared, Update};
 use crate::scheduler::{self, PoolState};
 use crate::status::{self, State, Status};
 use crate::sys::{random_hex, unix_now};
+use crate::update::{self, Calm, News};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
@@ -76,10 +77,16 @@ pub struct Manager {
     problem: Option<String>,
     errors: Vec<Option<String>>,
     waiting: Vec<Vec<u32>>,
+    news: watch::Receiver<News>,
+    calm: Calm,
+    /// The release being installed, and what does it.
+    installing: Option<(String, tokio::process::Child)>,
+    /// Not to be tried again before a restart.
+    gave_up: Option<String>,
 }
 
 impl Manager {
-    pub fn new(shared: Arc<Shared>, started: u64) -> Self {
+    pub fn new(shared: Arc<Shared>, started: u64, news: watch::Receiver<News>) -> Self {
         let (updates_tx, updates_rx) = mpsc::channel(256);
         let errors = vec![None; shared.cfg.repos.len()];
         let waiting = shared.cfg.repos.iter().map(|r| vec![0; r.pools.len()]).collect();
@@ -95,6 +102,10 @@ impl Manager {
             problem: None,
             errors,
             waiting,
+            news,
+            calm: Calm::new(),
+            installing: None,
+            gave_up: None,
         }
     }
 
@@ -152,6 +163,13 @@ impl Manager {
         };
         let mut status = Status::new(&cfg.global, state, self.started);
         status.problem = self.problem.clone();
+        status.update = match &self.installing {
+            Some((version, _)) => Some(format!("installing {version}")),
+            None => self.news.borrow().text.clone(),
+        };
+        if let Some(version) = self.gave_up.as_ref().filter(|&v| self.news.borrow().offers(v)) {
+            status.update = Some(format!("{version} could not be installed; see {}", update::LOG));
+        }
         status.memory_mib = self.runner_memory()
             + cfg.builder.as_ref().map_or(0, |b| b.memory_mib as u64) * self.running_builders().count() as u64;
         status.repos = cfg
@@ -278,6 +296,13 @@ impl Manager {
             }
             self.waiting[ri] = waiting;
         }
+        let yielding = self.yields_to_update();
+        if yielding {
+            // Without queue and reserve, only running jobs keep their runners.
+            for s in &mut states {
+                (s.min_idle, s.queued) = (0, 0);
+            }
+        }
         // VMs on their way out still hold their memory.
         let stopping = self.runners.values().filter(|a| a.phase == Phase::Stopping);
         let (held_count, mut held_mem) = stopping
@@ -292,7 +317,7 @@ impl Manager {
             g.memory_budget_mib.saturating_sub(held_mem),
             self.turn,
         );
-        let pressure = plan.iter().any(|a| a.unmet > 0);
+        let pressure = yielding || plan.iter().any(|a| a.unmet > 0);
 
         // Retire first so the capacity is available to the starts below.
         for (k, &(ri, pi)) in keys.iter().enumerate() {
@@ -313,6 +338,45 @@ impl Manager {
                 if let Err(e) = self.start(ri, pi) {
                     tracing::error!("starting a runner: {e:#}");
                 }
+            }
+        }
+        if yielding && self.runners.is_empty() && self.installing.is_none() {
+            self.install_update();
+        }
+    }
+
+    /// Whether to take no new jobs, because a release waits to be installed.
+    fn yields_to_update(&mut self) -> bool {
+        let Some(cfg) = &self.shared.cfg.update else { return false };
+        if let Some((version, child)) = &mut self.installing {
+            match child.try_wait() {
+                Ok(None) => return true,
+                // It would have stopped this process.
+                ended => {
+                    tracing::error!("installing {version} ended early: {ended:?}");
+                    self.gave_up = Some(version.clone());
+                    self.installing = None;
+                }
+            }
+        }
+        let Some((version, since)) = self.news.borrow().ready.clone() else { return false };
+        if self.gave_up.as_ref() == Some(&version) {
+            return false;
+        }
+        let busy = self.runners.values().filter(|a| a.phase == Phase::Busy).count() as u32;
+        let queued: u32 = self.waiting.iter().flatten().sum();
+        let known = self.errors.iter().all(Option::is_none);
+        self.calm.yields(cfg, since, known.then_some(busy + queued), Instant::now())
+    }
+
+    fn install_update(&mut self) {
+        let Some((version, _)) = self.news.borrow().ready.clone() else { return };
+        tracing::info!("no job is running: installing {version}");
+        match update::install(&version, &self.shared.cfg.global.state_dir) {
+            Ok(child) => self.installing = Some((version, child)),
+            Err(e) => {
+                tracing::error!("{e:#}");
+                self.gave_up = Some(version);
             }
         }
     }

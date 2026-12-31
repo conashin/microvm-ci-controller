@@ -111,10 +111,13 @@ jobs:
             fi
             printf '\nThe full CI-Gate runs on this branch: %s\n' \
               "$GITHUB_SERVER_URL/$GH_REPO/actions/workflows/ci.yml?query=branch%3A${BRANCH%/*}%2F${BRANCH#*/}"
+            # GitHub holds back what a bot's pull request starts, and the rule for
+            # the main branch does not count the check of the run started above.
+            printf 'First press "Approve workflows to run" below: `main` requires that check as well.\n'
             if [ -n "$VERSION" ]; then
-              printf 'Merge only when it has passed, then push the tag `v%s` to release.\n' "$VERSION"
+              printf 'Merge only when both have passed, then push the tag `v%s` to release.\n' "$VERSION"
             else
-              printf 'Merge only when it has passed. Only the tests use these, so there is nothing to release.\n'
+              printf 'Merge only when both have passed. Only the tests use these, so there is nothing to release.\n'
             fi
           } > "$RUNNER_TEMP/body"
           title="Update pinned versions${VERSION:+ ($VERSION)}"
