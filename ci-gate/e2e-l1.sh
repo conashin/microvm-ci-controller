@@ -112,7 +112,7 @@ diag() {
   tail -n 40 /var/log/mvos/controller-2.log 2>/dev/null || true
   for f in /var/lib/mvos/logs/*; do echo "---- $f"; tail -15 "$f"; done
 }
-trap '[ $FAILED = 0 ] || diag' EXIT
+trap '[ $? = 0 ] && [ $FAILED = 0 ] || diag' EXIT
 wait_for() { # seconds, description, command...
   local limit=$1 what=$2; shift 2
   local end=$(($(date +%s) + limit))
@@ -437,6 +437,9 @@ done
 echo "0-$((half - 1))" > /tmp/nodes/node0/cpulist
 echo "$half-$((half * 2 - 1))" > /tmp/nodes/node1/cpulist
 mount --bind /tmp/nodes /sys/devices/system/node
+# A node whose memory this container may not use does not count.
+echo 0-1 > /tmp/mems
+mount --bind /tmp/mems /sys/fs/cgroup/cpuset.mems.effective
 before=$(started)
 mvos restart | tee /tmp/restart
 check "the restart waits for the job" grep -q 'waiting for [1-9]' /tmp/restart
@@ -464,7 +467,7 @@ pass "the same process has started over"
 check "the job it waited for succeeded, with the setting it began with" \
   sh -c "[ '$(conclusion gamma long)' = success ] && echo '$(job_log gamma long | grep -o '@STAGE=[a-z]*@' | xargs)' | grep -q '@STAGE=one@'"
 wait_for 300 "gamma pull" done_job gamma pull
-cat /sys/fs/cgroup/mvos/s*/cpuset.cpus | sort -u > /tmp/places
+cat /sys/fs/cgroup/mvos/s*/cpuset.cpus | sort -u > /tmp/places || true
 cat /tmp/nodes/node*/cpulist > /tmp/halves
 mvos status | grep -E 'numa|node' || true
 check "the VMs are on the processors of both nodes, each on those of one" cmp /tmp/places /tmp/halves
