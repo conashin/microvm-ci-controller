@@ -471,7 +471,9 @@ cat /sys/fs/cgroup/mvos/s*/cpuset.cpus | sort -u > /tmp/places || true
 cat /tmp/nodes/node*/cpulist > /tmp/halves
 mvos status | grep -E 'numa|node' || true
 check "the VMs are on the processors of both nodes, each on those of one" cmp /tmp/places /tmp/halves
-check "the result names the node" sh -c "jq -se 'map(select(.repo == \"ci/gamma\")) | last.node | type == \"number\"' /var/lib/mvos/results.jsonl"
+# It is written down a moment after the platform knows that the job has ended.
+wait_for 60 "the result" jq -se 'map(select(.repo == "ci/gamma")) | last.node | type == "number"' /var/lib/mvos/results.jsonl
+pass "the result names the node"
 check "the platform says since when a job waits" sh -c "curl -sf -H 'Authorization: token $GITEA_TOKEN' $GITEA_URL/api/v1/repos/ci/gamma/actions/jobs | jq -e '.jobs | length > 0 and all(.created_at | type == \"string\" and (startswith(\"0001\") | not))'"
 check "the job using the remote mirror succeeded" test "$(conclusion gamma pull)" = success
 check "with the new setting" sh -c "echo '$(job_log gamma pull | grep -o '@STAGE=[a-z]*@' | xargs)' | grep -q '@STAGE=two@'"
