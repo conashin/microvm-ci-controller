@@ -143,7 +143,7 @@ fi
 cat <<'EOF'
 
 Installed. Next:
-  1. Edit /etc/mvos/mvos.toml and put each token in its token_file (chmod 600).
+  1. Edit /etc/mvos/mvos.toml and put each token or GitHub App key in its file (chmod 600).
   2. mvos-controller selftest        # proves snapshot restore works on this CPU
   3. rc-update add mvos-controller default && rc-service mvos-controller start
   4. mvos-controller status          # details: /var/log/mvos/controller.log

@@ -10,7 +10,7 @@ exec docker run --rm \
   -v "$PWD/.cache/target":/target -e CARGO_TARGET_DIR=/target \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   "$image" sh -c '
-    apk add -q musl-dev gcc make >/dev/null
+    apk add -q musl-dev gcc make openssl >/dev/null
     rustup component list --installed | grep -q clippy || rustup component add clippy rustfmt >/dev/null 2>&1
     cargo "$@"; status=$?
     chown -R "$HOST_UID:$HOST_GID" /src/controller /target /usr/local/cargo/registry

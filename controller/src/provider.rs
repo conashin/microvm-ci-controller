@@ -11,6 +11,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::{App, Token};
 use crate::config::{ProviderKind, Repo};
 use crate::sys::unix_now;
 
@@ -91,12 +92,16 @@ pub struct Client {
     pub kind: ProviderKind,
     pub repo: String,
     base: String,
-    token_file: PathBuf,
-    token: RwLock<String>,
+    auth: Auth,
     http: reqwest::Client,
     cache: Mutex<Cache>,
     /// The rate limit is used up until then.
     paused: Mutex<Option<Instant>>,
+}
+
+enum Auth {
+    File { path: PathBuf, token: RwLock<String> },
+    App(App),
 }
 
 /// Unchanged GitHub responses do not count against the rate limit.
@@ -161,7 +166,11 @@ fn rate_limit(status: StatusCode, headers: &HeaderMap, body: &str, now: u64) -> 
 
 impl Client {
     pub fn new(repo: &Repo) -> Result<Self> {
-        let token = read_token(&repo.token_file)?;
+        let auth = match (&repo.token_file, &repo.github_app) {
+            (Some(path), _) => Auth::File { path: path.clone(), token: RwLock::new(read_token(path)?) },
+            (None, Some(app)) => Auth::App(App::new(app)?),
+            (None, None) => bail!("{}: no credentials", repo.name),
+        };
         let base = match (repo.provider, &repo.api_url) {
             (ProviderKind::Github, url) => url.clone().unwrap_or_else(|| "https://api.github.com".into()),
             (ProviderKind::Gitea, Some(url)) => format!("{}/api/v1", url.trim_end_matches('/')),
@@ -171,8 +180,7 @@ impl Client {
             kind: repo.provider,
             repo: repo.name.clone(),
             base: base.trim_end_matches('/').to_string(),
-            token_file: repo.token_file.clone(),
-            token: RwLock::new(token),
+            auth,
             http: reqwest::Client::builder()
                 .user_agent(concat!("mvos-controller/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(30))
@@ -182,9 +190,9 @@ impl Client {
         })
     }
 
+    /// `path` is below the API root.
     fn request(&self, method: Method, path: &str, token: &str) -> reqwest::RequestBuilder {
-        let url = format!("{}/repos/{}/{path}", self.base, self.repo);
-        let req = self.http.request(method, url);
+        let req = self.http.request(method, format!("{}/{path}", self.base));
         match self.kind {
             ProviderKind::Github => req
                 .bearer_auth(token)
@@ -194,11 +202,70 @@ impl Client {
         }
     }
 
-    /// The token in the file now, if that is another one than `refused`.
-    fn new_token(&self, refused: &str) -> Option<String> {
-        let token = read_token(&self.token_file).ok().filter(|t| t != refused)?;
-        *self.token.write().unwrap() = token.clone();
-        Some(token)
+    async fn token(&self) -> Result<String> {
+        match &self.auth {
+            Auth::File { token, .. } => Ok(token.read().unwrap().clone()),
+            Auth::App(app) => self.app_token(app, None).await,
+        }
+    }
+
+    /// Another token than `refused`, if there is one.
+    async fn new_token(&self, refused: &str) -> Result<Option<String>> {
+        match &self.auth {
+            Auth::File { path, token } => {
+                let Some(new) = read_token(path).ok().filter(|t| t != refused) else { return Ok(None) };
+                tracing::info!(repo = self.repo, "the token was refused; using the new one in its file");
+                *token.write().unwrap() = new.clone();
+                Ok(Some(new))
+            }
+            Auth::App(app) => self.app_token(app, Some(refused)).await.map(Some),
+        }
+    }
+
+    /// The App's current token, or a new one if that is `refused` or runs out.
+    async fn app_token(&self, app: &App, refused: Option<&str>) -> Result<String> {
+        let mut held = app.token.lock().await;
+        let usable = held.as_ref().filter(|t| t.is_valid() && refused != Some(&t.text));
+        if let Some(t) = usable
+            && t.is_fresh()
+        {
+            return Ok(t.text.clone());
+        }
+        match self.fetch_app_token(app).await {
+            Ok(token) => Ok(held.insert(token).text.clone()),
+            Err(e) => {
+                let Some(t) = usable else { return Err(e.context("logging in as a GitHub App")) };
+                tracing::warn!(repo = self.repo, "renewing the token of the GitHub App: {e:#}");
+                Ok(t.text.clone())
+            }
+        }
+    }
+
+    async fn fetch_app_token(&self, app: &App) -> Result<Token> {
+        #[derive(Deserialize)]
+        struct Installation {
+            id: u64,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            token: String,
+        }
+        let statement = app.statement(unix_now())?;
+        // Looked up every time: it changes when the App is installed again.
+        let path = format!("repos/{}/installation", self.repo);
+        let response = self.request(Method::GET, &path, &statement).send().await?;
+        ensure!(response.status() != StatusCode::NOT_FOUND, "the App is not installed on {}", self.repo);
+        let installation: Installation = self.check(response).await?.json().await?;
+        // Good for this repository and what we do there, whatever else the App may do.
+        let body = json!({
+            "repositories": [self.repo.rsplit('/').next()],
+            "permissions": {"administration": "write", "actions": "read"},
+        });
+        let asked = Instant::now();
+        let path = format!("app/installations/{}/access_tokens", installation.id);
+        let response = self.request(Method::POST, &path, &statement).json(&body).send().await?;
+        let answer: Answer = self.check(response).await?.json().await?;
+        Ok(Token::new(answer.token, asked))
     }
 
     async fn call(&self, method: Method, path: &str, etag: Option<&str>, body: Option<&Value>) -> Result<Response> {
@@ -206,8 +273,9 @@ impl Client {
         if let Some(left) = paused.and_then(|t| t.checked_duration_since(Instant::now())) {
             bail!("rate limit reached; asking again in {}s", left.as_secs() + 1);
         }
+        let path = format!("repos/{}/{path}", self.repo);
         let send = |token: &str| {
-            let mut req = self.request(method.clone(), path, token);
+            let mut req = self.request(method.clone(), &path, token);
             if let Some(etag) = etag {
                 req = req.header(header::IF_NONE_MATCH, etag);
             }
@@ -216,16 +284,15 @@ impl Client {
             }
             req.send()
         };
-        let token = self.token.read().unwrap().clone();
+        let token = self.token().await?;
         let response = match send(&token).await {
             // Typically a kept connection that the other side had closed.
             Err(e) if method == Method::GET && !e.is_timeout() => send(&token).await?,
             first => first?,
         };
         if response.status() == StatusCode::UNAUTHORIZED
-            && let Some(token) = self.new_token(&token)
+            && let Some(token) = self.new_token(&token).await?
         {
-            tracing::info!(repo = self.repo, "the token was refused; using the new one in its file");
             return Ok(send(&token).await?);
         }
         Ok(response)
@@ -538,7 +605,8 @@ mod tests {
             name: "alice/app".into(),
             provider: ProviderKind::Github,
             api_url: Some(fake_github().await),
-            token_file: token.clone(),
+            token_file: Some(token.clone()),
+            github_app: None,
             env: Default::default(),
             pools: vec![],
         };
@@ -571,7 +639,8 @@ mod tests {
             name: "alice/app".into(),
             provider: ProviderKind::Github,
             api_url: Some(url),
-            token_file: token_file.clone(),
+            token_file: Some(token_file.clone()),
+            github_app: None,
             env: Default::default(),
             pools: vec![],
         };
@@ -600,6 +669,86 @@ mod tests {
         // And stays with it.
         std::fs::remove_file(file).unwrap();
         assert!(client.runners().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn logs_in_as_a_github_app() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        // How many tokens it gave out; only the last one is accepted. 0: not installed.
+        let given = Arc::new(AtomicU32::new(0));
+        let installed = Arc::new(AtomicU32::new(0));
+        let (g1, g2, i1) = (given.clone(), given.clone(), installed.clone());
+        let is_statement = |h: &HeaderMap| h["authorization"].to_str().unwrap().matches('.').count() == 2;
+        let app = Router::new()
+            .route(
+                "/repos/alice/app/installation",
+                get(move |headers: HeaderMap| async move {
+                    assert!(is_statement(&headers));
+                    match i1.load(SeqCst) {
+                        0 => Err(StatusCode::NOT_FOUND),
+                        id => Ok(Json(json!({"id": id}))),
+                    }
+                }),
+            )
+            .route(
+                "/app/installations/{id}/access_tokens",
+                post(move |Path(id): Path<u32>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(is_statement(&headers));
+                    assert_eq!(id, 42);
+                    assert_eq!(body["repositories"], json!(["app"]));
+                    assert_eq!(body["permissions"], json!({"administration": "write", "actions": "read"}));
+                    let n = g1.fetch_add(1, SeqCst) + 1;
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({"token": format!("ghs_{n}"), "expires_at": "2030-01-01T00:00:00Z"})),
+                    )
+                }),
+            )
+            .route(
+                "/repos/alice/app/actions/runners",
+                get(move |headers: HeaderMap| async move {
+                    if headers["authorization"] != format!("Bearer ghs_{}", g2.load(SeqCst)) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(Json(json!({"total_count": 0, "runners": []})))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let key = std::env::temp_dir().join(format!("mvos-login-{}.pem", std::process::id()));
+        crate::auth::tests::make_key(&key, &["genrsa", "-traditional"]);
+        let repo: Repo = toml::from_str(&format!(
+            "name = \"alice/app\"\nprovider = \"github\"\napi_url = \"{url}\"\npool = []\n\
+             github_app = {{ id = 7, private_key_file = \"{}\" }}",
+            key.display()
+        ))
+        .unwrap();
+        let client = Client::new(&repo).unwrap();
+        let error = format!("{:#}", client.runners().await.unwrap_err());
+        assert!(error.contains("the App is not installed on alice/app"), "{error}");
+        installed.store(42, SeqCst);
+        // One token serves all, also those who ask at the same time.
+        let (a, b) = tokio::join!(client.runners(), client.runners());
+        assert!(a.is_ok() && b.is_ok() && client.runners().await.is_ok());
+        assert_eq!(given.load(SeqCst), 1);
+        // Revoked: get another one, once.
+        given.fetch_add(1, SeqCst);
+        assert!(client.runners().await.is_ok());
+        assert_eq!(given.load(SeqCst), 3);
+        // About to run out: get another one before that.
+        let Auth::App(app) = &client.auth else { panic!() };
+        let age = |minutes: u64| Token::new("ghs_3".into(), Instant::now() - Duration::from_secs(minutes * 60));
+        *app.token.lock().await = Some(age(57));
+        assert!(client.runners().await.is_ok());
+        assert_eq!(given.load(SeqCst), 4);
+        // If that fails, the old one is used as long as it lasts.
+        installed.store(0, SeqCst);
+        *app.token.lock().await = Some(Token::new("ghs_4".into(), Instant::now() - Duration::from_secs(57 * 60)));
+        assert!(client.runners().await.is_ok());
+        *app.token.lock().await = Some(age(61));
+        assert!(client.runners().await.is_err());
+        std::fs::remove_file(key).unwrap();
     }
 
     #[tokio::test]
@@ -754,7 +903,8 @@ mod tests {
             name: "alice/app".into(),
             provider: ProviderKind::Github,
             api_url: Some(url),
-            token_file: token.clone(),
+            token_file: Some(token.clone()),
+            github_app: None,
             env: Default::default(),
             pools: vec![],
         };

@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.3.2.tar.gz /root/mvos-0.3.2.tar.gz
+pct push 101 mvos-0.4.0.tar.gz /root/mvos-0.4.0.tar.gz
 pct enter 101
 . /etc/profile                    # 在容器裡執行：pct enter 的 PATH 少了 /usr/local/bin；接著照第 2 節安裝
 ```
@@ -54,7 +54,7 @@ pct enter 101
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.3.2.tar.gz && cd mvos-0.3.2
+tar -xzf mvos-0.4.0.tar.gz && cd mvos-0.4.0
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -70,10 +70,28 @@ mvos-controller selftest
 
 ## 3. 設定 Repo
 
-編輯 `/etc/mvos/mvos.toml`（範例內有註解）。token 檔權限 600。
+編輯 `/etc/mvos/mvos.toml`（範例內有註解）。token 檔與私鑰檔權限 600。
 
 - **GitHub**：fine-grained token，僅選需要的 Repo，權限 `Administration: Read and write`、`Actions: Read`。
+  - **或用 GitHub App**（見下），不必定期更換 token；每個 Repo 在 `token_file` 與 `github_app` 之間擇一。
 - **Gitea**：有該 Repo 管理權限的 access token。Gitea 在內網時，另外在 `/etc/mvos/nft.d/` 放行（見該目錄的 README）。
+
+**改用 GitHub App**：
+
+1. 在 GitHub 的 Settings → Developer settings → GitHub Apps 新增 App。名稱與 Homepage URL 自訂，取消勾選 Webhook 的 Active；
+   Repository permissions 設 `Administration: Read and write`、`Actions: Read-only`；安裝範圍選 Only on this account。
+   Repo 屬於組織時，App 要建在該組織底下。
+2. 在 App 頁面記下 Client ID，按 Generate a private key 下載 `.pem`，放到 L1 的 `/etc/mvos/github-app.pem`（權限 600），其他副本刪除。
+3. 在 App 的 Install App 頁面安裝到帳號，選 Only select repositories，勾選要用的 Repo。
+4. 在 `mvos.toml` 把該 Repo 的 `token_file` 換成下面這行，再重啟控制器。多個 Repo 可共用同一個 App。
+
+```toml
+github_app = { id = "Iv23li...", private_key_file = "/etc/mvos/github-app.pem" }
+```
+
+控制器用私鑰換取一小時有效的 token，到期前自動更新；每個 token 只能用在單一 Repo，權限也只有上面兩項。
+私鑰能取得 App 所有安裝的權限，要當成密碼保管。更換私鑰不用重啟：先覆寫 `.pem` 檔，再到 GitHub 刪除舊的。
+同一帳號下用 App 的 Repo 共用請求額度（至少每小時 5,000 次）。
 
 ```sh
 mvos-controller check-config
@@ -167,6 +185,7 @@ Guest 是 Ubuntu 24.04，內建 Docker（含 Buildx、Compose）、Node.js 26、
   斷線時正在跑 job 的舊註冊會被 GitHub 拒絕刪除（`currently running a job`），等平台判定該 job 結束後自動刪除；想快一點就在平台上取消那個 run。
   控制器每次查詢要在 30 秒內讀完，連線很慢時先用 `curl -so /dev/null -m 60 -w '%{speed_download}\n' https://api.github.com/meta` 確認速度。
 - **達到平台的請求上限**：`status` 會顯示 `rate limit reached; asking again in …s`。控制器在那之前不再對該 repo 發出請求，之後自動恢復；執行中的 job 不受影響，但這段時間結束的 job 讀不到結果，會記為未通過。
+- **`the App is not installed on …`**：到 App 的 Install App 頁面，確認已勾選該 Repo。
 - `mvos-controller cleanup`：清掉異常中斷留下的 VM 與網路（服務停止時使用）。
 
 ## Guest 環境

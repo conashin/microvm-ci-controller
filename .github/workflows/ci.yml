@@ -2,7 +2,7 @@ name: CI-Gate
 
 # Every push and pull request: the checks that need no KVM.
 # A v* tag, or a manual run: the whole gate, which is the only way to get a
-# deploy bundle. A tag also publishes it as a release.
+# deploy bundle. A tag also publishes it as a release, v*-rc.N as a pre-release.
 
 on:
   push:
@@ -187,4 +187,7 @@ jobs:
         run: |
           for i in 1 2 3; do gh run download "$GITHUB_RUN_ID" --name mvos-bundle && break; [ $i -lt 3 ]; sleep 20; done
           for i in 1 2 3; do gh run download "$GITHUB_RUN_ID" --name mvos-signature && break; [ $i -lt 3 ]; sleep 20; done
-          gh release create "$GITHUB_REF_NAME" mvos-*.tar.gz* --verify-tag --generate-notes
+          # Hosts that update themselves ask for the latest release, which a
+          # candidate (v1.2.3-rc.1) never is.
+          case $GITHUB_REF_NAME in *-*) pre=true ;; *) pre=false ;; esac
+          gh release create "$GITHUB_REF_NAME" mvos-*.tar.gz* --verify-tag --generate-notes --prerelease=$pre

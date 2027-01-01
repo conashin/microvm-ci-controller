@@ -1,3 +1,4 @@
+mod auth;
 mod certs;
 mod cgroup;
 mod config;
@@ -57,6 +58,9 @@ async fn main() -> Result<()> {
         require_nested_kvm(&cfg)?;
     }
     if command == "check-config" {
+        for app in cfg.repos.iter().filter_map(|r| r.github_app.as_ref()) {
+            auth::App::new(app)?;
+        }
         println!("{}: ok, {} repo(s)", path.display(), cfg.repos.len());
         return Ok(());
     }
