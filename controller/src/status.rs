@@ -46,6 +46,9 @@ pub struct Status {
     /// What a restart is waiting for, if one was asked for.
     #[serde(default)]
     pub restart: Option<String>,
+    /// How the VMs are spread over the NUMA nodes, or why they are not.
+    #[serde(default)]
+    pub numa: Option<String>,
     pub max_runners: u32,
     pub memory_mib: u64,
     pub memory_budget_mib: u64,
@@ -68,6 +71,8 @@ pub struct Repo {
     /// What went wrong when the platform was last asked.
     pub error: Option<String>,
     pub builder: bool,
+    #[serde(default)]
+    pub builder_node: Option<u32>,
     pub pools: Vec<Pool>,
 }
 
@@ -91,6 +96,9 @@ pub struct Runner {
     pub phase: String,
     /// Unix time the phase began.
     pub since: u64,
+    /// The NUMA node it is bound to.
+    #[serde(default)]
+    pub node: Option<u32>,
 }
 
 impl Status {
@@ -106,6 +114,7 @@ impl Status {
             reloading: None,
             change: None,
             restart: None,
+            numa: None,
             max_runners: g.max_runners,
             memory_mib: 0,
             memory_budget_mib: g.memory_budget_mib,
@@ -233,8 +242,14 @@ fn render(status: &Status, results: &[Value], now: u64) -> String {
         "runners {runners}/{}, memory {}/{} MiB",
         status.max_runners, status.memory_mib, status.memory_budget_mib
     ));
+    if let Some(n) = &status.numa {
+        line(format!("numa: {n}"));
+    }
+    let on = |node: Option<u32>| node.map_or(String::new(), |n| format!(", node {n}"));
     for repo in &status.repos {
-        line(format!("\n{}{}", repo.name, if repo.builder { "  (builder started)" } else { "" }));
+        let builder =
+            if repo.builder { format!("  (builder started{})", on(repo.builder_node)) } else { String::new() };
+        line(format!("\n{}{builder}", repo.name));
         if let Some(e) = &repo.error {
             line(format!("  PROBLEM: {e}"));
         }
@@ -256,7 +271,7 @@ fn render(status: &Status, results: &[Value], now: u64) -> String {
                 ));
             }
             for r in &pool.runners {
-                line(format!("    {:<9} {:>7}  {}", r.phase, age(now, r.since), r.name));
+                line(format!("    {:<9} {:>7}  {}{}", r.phase, age(now, r.since), r.name, on(r.node)));
             }
         }
     }
@@ -287,18 +302,26 @@ mod tests {
         s.memory_mib = 4096;
         s.update = Some("9.9.9 is available".into());
         s.restart = Some("waiting for 1 job(s)".into());
+        s.numa = Some("node 0 has 2 vCPUs".into());
         s.change = Some(Change { seq: 1, time: 7705, ok: false, text: "no such file".into() });
         s.repos.push(Repo {
             name: "alice/app".into(),
             error: Some("listing runners: 401 Unauthorized".into()),
             builder: true,
+            builder_node: Some(0),
             pools: vec![Pool {
                 label: "mvos".into(),
                 min_idle: 1,
                 max: 4,
                 queued: 2,
                 paused_until: Some(8045),
-                runners: vec![Runner { name: "mvos-aa-3-bb".into(), slot: 3, phase: "busy".into(), since: 7700 }],
+                runners: vec![Runner {
+                    name: "mvos-aa-3-bb".into(),
+                    slot: 3,
+                    phase: "busy".into(),
+                    since: 7700,
+                    node: Some(1),
+                }],
             }],
         });
         s
@@ -318,10 +341,11 @@ mod tests {
             "restart: waiting for 1 job(s)",
             "reload: FAILED, 5m ago: no such file",
             "runners 1/8, memory 4096/32768 MiB",
-            "alice/app  (builder started)",
+            "numa: node 0 has 2 vCPUs",
+            "alice/app  (builder started, node 0)",
             "PROBLEM: listing runners: 401",
             "mvos: 1 of max 4, min_idle 1, 2 queued, PAUSED for 40s",
-            "busy           5m  mvos-aa-3-bb",
+            "busy           5m  mvos-aa-3-bb, node 1",
             "16m ago  alice/app mvos  not passed (failure)  mvos-aa-1-cc",
         ] {
             assert!(shown.contains(expected), "{expected:?} is missing from:\n{shown}");

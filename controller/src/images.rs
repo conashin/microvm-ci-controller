@@ -141,7 +141,7 @@ impl Images {
         tokio::fs::create_dir_all(&tmp).await?;
         let blank = self.blank_disk(flavor.disk_gib).await?;
         let disks = Disks { scratch: &blank, cache: None, snapshot: None };
-        let mut vm = Vm::spawn(&self.g, slot, flavor.size(), disks, false).await?;
+        let mut vm = Vm::spawn(&self.g, slot, flavor.size(), disks, false, None).await?;
         let result = async {
             vm.boot(flavor.size(), false, false).await?;
             wait_ready(&mut vm, Duration::from_secs(self.g.start_timeout_seconds)).await?;

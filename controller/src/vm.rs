@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::config::Global;
 use crate::net;
+use crate::numa::Place;
 use crate::sys::run;
 
 pub const BOOT_ARGS: &str =
@@ -83,8 +84,16 @@ pub struct Vm {
 }
 
 impl Vm {
-    /// Set up the network and jail for `slot` and start an idle Firecracker process.
-    pub async fn spawn(g: &Global, slot: u32, size: Size, disks: Disks<'_>, builder: bool) -> Result<Vm> {
+    /// Set up the network and jail for `slot` and start an idle Firecracker process,
+    /// at `place` if there is one.
+    pub async fn spawn(
+        g: &Global,
+        slot: u32,
+        size: Size,
+        disks: Disks<'_>,
+        builder: bool,
+        place: Option<&Place>,
+    ) -> Result<Vm> {
         let uid = g.uid_base + slot;
         let id = format!("s{slot}");
         let base = g.state_dir.join("jail");
@@ -123,6 +132,9 @@ impl Vm {
             cmd.args(["--cgroup-version", "2", "--parent-cgroup", "mvos"])
                 .args(["--cgroup", &format!("cpu.max={} 100000", size.vcpus as u64 * 100_000)])
                 .args(["--cgroup", &format!("memory.max={mem}")]);
+            if let Some(p) = place {
+                cmd.args(["--cgroup", &format!("cpuset.cpus={}", p.cpus)]);
+            }
         }
         let mut child = cmd
             .args(["--", "--api-sock", "/api.sock"])

@@ -22,6 +22,15 @@ pub struct Config {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
+pub enum Numa {
+    /// VMs run on any processor.
+    Off,
+    /// Each VM runs on the processors of one node, if this host has several.
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub enum RestoreMode {
     /// Restore every runner from a golden snapshot.
     Snapshot,
@@ -102,6 +111,7 @@ pub struct Global {
     pub restore: RestoreMode,
     pub registry_mirror: RegistryMirror,
     pub cgroups: bool,
+    pub numa: Numa,
     pub uid_base: u32,
     pub poll_seconds: u64,
     pub start_timeout_seconds: u64,
@@ -124,6 +134,7 @@ impl Default for Global {
             restore: RestoreMode::Snapshot,
             registry_mirror: RegistryMirror::Off,
             cgroups: true,
+            numa: Numa::Off,
             uid_base: 20000,
             poll_seconds: 10,
             start_timeout_seconds: 180,
@@ -314,6 +325,7 @@ impl Config {
         let g = &self.global;
         ensure!(g.max_runners > 0, "global.max_runners must be at least 1");
         ensure!(g.poll_seconds > 0, "global.poll_seconds must be at least 1");
+        ensure!(g.numa == Numa::Off || g.cgroups, "global.numa = \"auto\" needs cgroups = true");
         if let Some(u) = &self.update {
             ensure!((1..=720).contains(&u.check_hours), "update.check_hours must be 1..=720");
             ensure!(u.idle_minutes <= 1440, "update.idle_minutes must be at most 1440");

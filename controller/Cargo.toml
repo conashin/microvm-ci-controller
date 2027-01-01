@@ -1,6 +1,6 @@
 [package]
 name = "mvos-controller"
-version = "0.5.0-rc.1"
+version = "0.6.0"
 edition = "2024"
 publish = false
 
@@ -21,7 +21,7 @@ rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-time = "0.3"
+time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "signal", "net", "io-util", "fs", "sync", "time"] }
 toml = "0.9"
 tracing = "0.1"

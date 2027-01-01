@@ -5,6 +5,7 @@ mod config;
 mod images;
 mod manager;
 mod net;
+mod numa;
 mod provider;
 mod reload;
 mod runner;
@@ -26,7 +27,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 
-use crate::config::{Config, RestoreMode};
+use crate::config::{Config, Numa, RestoreMode};
 use crate::reload::Order;
 use crate::runner::Shared;
 use crate::status::{State, Status};
@@ -81,7 +82,7 @@ async fn main() -> Result<()> {
     }
     net::require_firewall().await?;
     if cfg.global.cgroups {
-        cgroup::delegate(Path::new(cgroup::ROOT))?;
+        cgroup::delegate(Path::new(cgroup::ROOT), cfg.global.numa == Numa::Auto)?;
     }
     let started = sys::unix_now();
     if command == "run" {

@@ -427,6 +427,16 @@ check "the other repository kept its runner" test "$(names alpha)" = "$alpha_run
 echo "== restart: for a remote mirror, on a private address, once the job has ended"
 sed -i "s|^registry_mirror = .*|registry_mirror = \"http://$MIRROR_IP:5000\"|" /etc/mvos/mvos.toml
 check "a reload refuses what it cannot change" sh -c '! mvos-controller --config /etc/mvos/mvos.toml reload'
+# With it, VMs are placed on NUMA nodes. This machine has one, so show it two.
+sed -i 's/^\[global\]$/&\nnuma = "auto"/' /etc/mvos/mvos.toml
+half=$(($(nproc) / 2))
+for node in 0 1; do
+  mkdir -p /tmp/nodes/node$node
+  printf 'Node %s MemTotal: 33554432 kB\nNode %s MemFree: 33554432 kB\n' $node $node > /tmp/nodes/node$node/meminfo
+done
+echo "0-$((half - 1))" > /tmp/nodes/node0/cpulist
+echo "$half-$((half * 2 - 1))" > /tmp/nodes/node1/cpulist
+mount --bind /tmp/nodes /sys/devices/system/node
 before=$(started)
 mvos restart | tee /tmp/restart
 check "the restart waits for the job" grep -q 'waiting for [1-9]' /tmp/restart
@@ -454,6 +464,12 @@ pass "the same process has started over"
 check "the job it waited for succeeded, with the setting it began with" \
   sh -c "[ '$(conclusion gamma long)' = success ] && echo '$(job_log gamma long | grep -o '@STAGE=[a-z]*@' | xargs)' | grep -q '@STAGE=one@'"
 wait_for 300 "gamma pull" done_job gamma pull
+cat /sys/fs/cgroup/mvos/s*/cpuset.cpus | sort -u > /tmp/places
+cat /tmp/nodes/node*/cpulist > /tmp/halves
+mvos status | grep -E 'numa|node' || true
+check "the VMs are on the processors of both nodes, each on those of one" cmp /tmp/places /tmp/halves
+check "the result names the node" sh -c "jq -se 'map(select(.repo == \"ci/gamma\")) | last.node | type == \"number\"' /var/lib/mvos/results.jsonl"
+check "the platform says since when a job waits" sh -c "curl -sf -H 'Authorization: token $GITEA_TOKEN' $GITEA_URL/api/v1/repos/ci/gamma/actions/jobs | jq -e '.jobs | length > 0 and all(.created_at | type == \"string\" and (startswith(\"0001\") | not))'"
 check "the job using the remote mirror succeeded" test "$(conclusion gamma pull)" = success
 check "with the new setting" sh -c "echo '$(job_log gamma pull | grep -o '@STAGE=[a-z]*@' | xargs)' | grep -q '@STAGE=two@'"
 curl -sf "http://$MIRROR_IP:5000/v2/_catalog" > /tmp/catalog || true

@@ -8,13 +8,15 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::{Config, Global, Pool, Repo, RestoreMode};
+use crate::cgroup;
+use crate::config::{Config, Global, Numa, Pool, Repo, RestoreMode};
 use crate::images::{Flavor, Images};
 use crate::net;
+use crate::numa::{self, Node, Place};
 use crate::provider::{self, Client, QueuedJob, Runner};
 use crate::reload::{self, Order};
 use crate::runner::{self, Control, RunnerSpec, Shared, Update};
-use crate::scheduler::{self, PoolState};
+use crate::scheduler::{self, Job, PoolState};
 use crate::status::{self, Change, State, Status};
 use crate::storage::Store;
 use crate::sys::{random_hex, unix_now};
@@ -48,6 +50,8 @@ struct Active {
     /// Since when the platform lists it as gone, or not at all.
     offline: Option<Instant>,
     control: watch::Sender<Control>,
+    /// The NUMA node it is bound to.
+    node: Option<u32>,
 }
 
 impl Active {
@@ -87,6 +91,7 @@ impl Active {
 
 struct Builder {
     control: watch::Sender<Control>,
+    node: Option<u32>,
     task: JoinHandle<()>,
     last_needed: Instant,
 }
@@ -179,7 +184,9 @@ pub struct Manager {
     backoff: HashMap<(usize, usize), Backoff>,
     updates_tx: mpsc::Sender<Update>,
     updates_rx: mpsc::Receiver<Update>,
-    turn: usize,
+    /// Empty if VMs are not to be placed, for the reason in `numa_off` if there is one.
+    nodes: Vec<Node>,
+    numa_off: Option<String>,
     /// Unix time the controller started.
     started: u64,
     /// For `status`: what stops all repos, what stops one, and jobs waiting per pool.
@@ -213,7 +220,8 @@ impl Manager {
             backoff: HashMap::new(),
             updates_tx,
             updates_rx,
-            turn: 0,
+            nodes: Vec::new(),
+            numa_off: None,
             started,
             problem: None,
             errors,
@@ -451,6 +459,7 @@ impl Manager {
                     slot,
                     phase: format!("{:?}", a.phase).to_lowercase(),
                     since: ago(a.since),
+                    node: a.node,
                 })
                 .collect(),
         };
@@ -477,6 +486,10 @@ impl Manager {
             }
         });
         status.memory_mib = self.memory_used();
+        status.numa = match &self.numa_off {
+            Some(reason) => Some(format!("VMs are not placed: {reason}")),
+            None => (!self.nodes.is_empty()).then(|| numa::describe(&self.nodes, &self.loads())),
+        };
         status.repos = cfg
             .repos
             .iter()
@@ -485,6 +498,7 @@ impl Manager {
                 name: r.name.clone(),
                 error: self.errors[ri].clone(),
                 builder: self.running_builders().any(|b| b == ri),
+                builder_node: self.builders.get(&ri).and_then(|b| b.node),
                 pools: r.pools.iter().enumerate().map(|(pi, p)| pool(ri, pi, p)).collect(),
             })
             .collect();
@@ -497,6 +511,42 @@ impl Manager {
 
     fn runner_memory(&self) -> u64 {
         self.runners.values().map(|a| self.shared.cfg.repos[a.repo].pools[a.pool].memory_mib as u64).sum()
+    }
+
+    /// Read the NUMA nodes. Every time: the processors of a container can change.
+    fn survey(&mut self) {
+        if self.shared.cfg.global.numa == Numa::Off {
+            return;
+        }
+        let (nodes, off) = match numa::read(numa::NODES.as_ref(), cgroup::ROOT.as_ref()) {
+            Ok(nodes) => (nodes, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        };
+        if let Some(reason) = &off
+            && off != self.numa_off
+        {
+            tracing::warn!("VMs are not placed on NUMA nodes: {reason}");
+        }
+        (self.nodes, self.numa_off) = (nodes, off);
+    }
+
+    /// What the VMs take of the NUMA nodes.
+    fn loads(&self) -> Vec<numa::Load> {
+        let cfg = &self.shared.cfg;
+        let runners = self.runners.values().filter_map(|a| {
+            let p = &cfg.repos[a.repo].pools[a.pool];
+            Some(numa::Load { node: a.node?, vcpus: p.vcpus.into(), memory_mib: p.memory_mib.into() })
+        });
+        let builders = self.builders.values().zip(cfg.builder.iter().cycle());
+        let builders = builders.filter_map(|(b, size)| {
+            Some(numa::Load { node: b.node?, vcpus: size.vcpus.into(), memory_mib: size.memory_mib.into() })
+        });
+        runners.chain(builders).collect()
+    }
+
+    /// Where a VM of this size goes, if that matters.
+    fn place(&self, vcpus: u8, memory_mib: u32, near: Option<u32>) -> Option<Place> {
+        numa::place(&self.nodes, &self.loads(), vcpus.into(), memory_mib.into(), near)
     }
 
     fn memory_used(&self) -> u64 {
@@ -576,17 +626,22 @@ impl Manager {
             queued.push(self.queues[i].update(jobs.ok(), Instant::now()));
         }
         self.expire().await;
+        self.survey();
         self.builders_tick(&queued);
 
         // One entry per pool, in configuration order.
         let mut keys = Vec::new();
         let mut states = Vec::new();
+        let mut jobs = Vec::new();
+        let now = unix_now();
         for (ri, repo) in shared.cfg.repos.iter().enumerate() {
             let mut waiting = vec![0u32; repo.pools.len()];
             for job in &queued[ri] {
                 let takes = |p: &Pool| !p.leaving() && provider::pool_matches(&p.label, &job.labels);
                 if let Some(pi) = repo.pools.iter().position(takes) {
                     waiting[pi] += 1;
+                    let waited = Duration::from_secs(job.created.map_or(0, |t| now.saturating_sub(t)));
+                    jobs.push(Job { pool: keys.len() + pi, waited });
                 }
             }
             for (pi, pool) in repo.pools.iter().enumerate() {
@@ -601,7 +656,7 @@ impl Manager {
                     starting: count(Phase::Starting),
                     idle: count(Phase::Idle),
                     busy: count(Phase::Busy),
-                    queued: waiting[pi],
+                    paused: self.paused(&(ri, pi)),
                 });
             }
             self.waiting[ri] = waiting;
@@ -610,8 +665,9 @@ impl Manager {
         let yielding = updating || self.restart;
         if yielding {
             // Without queue and reserve, only running jobs keep their runners.
+            jobs.clear();
             for s in &mut states {
-                (s.min_idle, s.queued) = (0, 0);
+                s.min_idle = 0;
             }
         }
         // VMs on their way out still hold their memory.
@@ -627,12 +683,11 @@ impl Manager {
         {
             held_mem += r.memory_mib;
         }
-        self.turn = self.turn.wrapping_add(1);
         let plan = scheduler::allocate(
             &states,
+            &jobs,
             g.max_runners.saturating_sub(held_count),
             g.memory_budget_mib.saturating_sub(held_mem),
-            self.turn,
         );
         let pressure = yielding || plan.iter().any(|a| a.unmet > 0);
 
@@ -649,7 +704,7 @@ impl Manager {
         for (k, &(ri, pi)) in keys.iter().enumerate() {
             let s = states[k];
             let missing = plan[k].allowed.saturating_sub(s.starting + s.idle + s.busy);
-            if self.backoff.get(&(ri, pi)).and_then(|b| b.until).is_some_and(|t| t > Instant::now()) {
+            if s.paused {
                 continue;
             }
             for _ in 0..missing {
@@ -707,6 +762,11 @@ impl Manager {
         }
     }
 
+    /// Whether this (repo, pool) gets no new runners for now, after repeated failures.
+    fn paused(&self, key: &(usize, usize)) -> bool {
+        self.backoff.get(key).and_then(|b| b.until).is_some_and(|t| t > Instant::now())
+    }
+
     fn start(&mut self, repo: usize, pool: usize) -> Result<()> {
         let shared = self.shared.clone();
         let free = |s: &u32| !shared.reserves(*s) && !self.runners.contains_key(s);
@@ -717,6 +777,8 @@ impl Manager {
         let (control, receiver) = watch::channel(Control::default());
         tracing::info!(runner = name, repo = shared.cfg.repos[repo].name, "starting");
         let provider_id = Arc::new(OnceLock::new());
+        let p = &shared.cfg.repos[repo].pools[pool];
+        let place = self.place(p.vcpus, p.memory_mib, self.builders.get(&repo).and_then(|b| b.node));
         self.runners.insert(
             slot,
             Active {
@@ -728,9 +790,10 @@ impl Manager {
                 provider_id: provider_id.clone(),
                 offline: None,
                 control,
+                node: place.as_ref().map(|p| p.node),
             },
         );
-        let spec = RunnerSpec { slot, repo, pool, name, provider_id };
+        let spec = RunnerSpec { slot, repo, pool, name, provider_id, place };
         tokio::spawn(runner::run(shared, spec, receiver, self.updates_tx.clone()));
         Ok(())
     }
@@ -813,8 +876,10 @@ impl Manager {
                         continue;
                     }
                     let (control, receiver) = watch::channel(Control::default());
-                    let task = tokio::spawn(runner::run_builder(self.shared.clone(), repo, receiver));
-                    self.builders.insert(repo, Builder { control, task, last_needed: Instant::now() });
+                    let place = self.place(cfg.vcpus, cfg.memory_mib, None);
+                    let node = place.as_ref().map(|p| p.node);
+                    let task = tokio::spawn(runner::run_builder(self.shared.clone(), repo, place, receiver));
+                    self.builders.insert(repo, Builder { control, node, task, last_needed: Instant::now() });
                 }
                 _ => {}
             }
@@ -907,6 +972,7 @@ mod tests {
             provider_id: Arc::default(),
             offline: None,
             control: watch::channel(Control::default()).0,
+            node: None,
         };
         let mut a = new();
         a.observe(Some(&runner(false, false)), at(0));
@@ -961,7 +1027,17 @@ mod tests {
     fn add_runner(m: &mut Manager, slot: u32, repo: usize, phase: Phase) -> watch::Receiver<Control> {
         let (control, receiver) = watch::channel(Control::default());
         let (name, since) = (format!("r{slot}"), Instant::now());
-        let a = Active { repo, pool: 0, name, phase, since, provider_id: Arc::default(), offline: None, control };
+        let a = Active {
+            repo,
+            pool: 0,
+            name,
+            phase,
+            since,
+            provider_id: Arc::default(),
+            offline: None,
+            control,
+            node: None,
+        };
         m.runners.insert(slot, a);
         receiver
     }
@@ -1046,6 +1122,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_runner_goes_to_the_node_of_its_builder() {
+        let (mut m, dir) = manager("numa", axum::Router::new()).await;
+        assert!(m.place(1, 1024, Some(0)).is_none() && m.loads().is_empty(), "off");
+        m.nodes = numa::tests::nodes(2, 8);
+        for (slot, repo, node) in [(3, 0, Some(0)), (4, 1, None)] {
+            add_runner(&mut m, slot, repo, Phase::Busy);
+            m.runners.get_mut(&slot).unwrap().node = node;
+        }
+        assert_eq!(numa::describe(&m.nodes, &m.loads()), "node 0 has 1 vCPUs on 8 CPUs, node 1 has 0 vCPUs on 8 CPUs");
+        assert_eq!(m.place(1, 1024, None).unwrap().node, 1);
+        assert_eq!(m.place(1, 1024, Some(0)).unwrap().node, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_restart_waits_for_jobs_and_a_usable_file() {
         let (mut m, dir) = manager("restart", axum::Router::new()).await;
         assert!(!m.may_restart(), "nobody asked");
@@ -1117,7 +1208,7 @@ mod tests {
     fn a_queue_that_cannot_be_read_is_not_empty() {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
-        let job = || QueuedJob { labels: vec!["mvos".into()] };
+        let job = || QueuedJob { created: None, labels: vec!["mvos".into()] };
         let mut q = Queue::default();
         assert_eq!(q.update(None, at(0)).len(), 0);
         assert_eq!(q.update(Some(vec![job(), job()]), at(10)).len(), 2);
