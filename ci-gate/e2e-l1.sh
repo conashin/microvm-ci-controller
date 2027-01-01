@@ -370,6 +370,13 @@ api /user/repos -d '{"name":"gamma","auto_init":true,"private":true}' >/dev/null
 mvos() { mvos-controller --config /etc/mvos/mvos.toml "$@"; }
 names() { api "/repos/ci/$1/actions/runners" | jq -r '.runners[]?.name' | sort | xargs; }
 started() { jq .started /var/lib/mvos/status.json; }
+# Each push to beta has run all its workflows again. With such a job, three builders
+# and gamma's job, the memory budget would leave no room for alpha's idle runner.
+cat > /tmp/settled.jq <<'EOF'
+def pools(repo): .repos[] | select(.name == repo).pools;
+(pools("ci/beta") | all(.queued == 0 and .runners == [])) and (pools("ci/alpha") | any(.[].runners[]; .phase == "idle"))
+EOF
+wait_for 240 "beta to be done and alpha's runner to wait" jq -e -f /tmp/settled.jq /var/lib/mvos/status.json
 alpha_runner=$(names alpha)
 # No pool has had a VM of this size: its snapshot is made meanwhile.
 cat >> /etc/mvos/mvos.toml <<EOF
