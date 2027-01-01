@@ -28,7 +28,7 @@ pub async fn run(shared: &Shared) -> Result<()> {
 
 async fn rounds(shared: &Shared, flavor: Flavor, rounds: usize) -> Result<()> {
     let g = &shared.cfg.global;
-    let slot = shared.bake_slot();
+    let slot = shared.bake_slot;
     let cold = g.restore == RestoreMode::Cold;
     if !cold {
         let started = Instant::now();
@@ -44,7 +44,7 @@ async fn rounds(shared: &Shared, flavor: Flavor, rounds: usize) -> Result<()> {
         };
         let disks = Disks { scratch: &scratch, cache: None, snapshot: (!cold).then_some((&mem, &state)) };
         let started = Instant::now();
-        let mut vm = Vm::spawn(g, slot, flavor.size(), disks, false).await?;
+        let mut vm = Vm::spawn(g, slot, flavor.size(), disks, false, None).await?;
         let mut ready_ms = 0;
         let result = async {
             if cold {

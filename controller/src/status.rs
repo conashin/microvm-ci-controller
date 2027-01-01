@@ -37,10 +37,32 @@ pub struct Status {
     /// About a newer release.
     #[serde(default)]
     pub update: Option<String>,
+    /// How far a reload is, while there is one.
+    #[serde(default)]
+    pub reloading: Option<String>,
+    /// What the last one came to.
+    #[serde(default)]
+    pub change: Option<Change>,
+    /// What a restart is waiting for, if one was asked for.
+    #[serde(default)]
+    pub restart: Option<String>,
+    /// How the VMs are spread over the NUMA nodes, or why they are not.
+    #[serde(default)]
+    pub numa: Option<String>,
     pub max_runners: u32,
     pub memory_mib: u64,
     pub memory_budget_mib: u64,
     pub repos: Vec<Repo>,
+}
+
+/// The answer to `mvos-controller reload`, or why a restart was called off.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Change {
+    /// Counts up.
+    pub seq: u64,
+    pub time: u64,
+    pub ok: bool,
+    pub text: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +71,8 @@ pub struct Repo {
     /// What went wrong when the platform was last asked.
     pub error: Option<String>,
     pub builder: bool,
+    #[serde(default)]
+    pub builder_node: Option<u32>,
     pub pools: Vec<Pool>,
 }
 
@@ -56,6 +80,7 @@ pub struct Repo {
 pub struct Pool {
     pub label: String,
     pub min_idle: u32,
+    /// 0 if it is leaving: `mvos.toml` has changed.
     pub max: u32,
     /// Jobs waiting on the platform.
     pub queued: u32,
@@ -71,6 +96,9 @@ pub struct Runner {
     pub phase: String,
     /// Unix time the phase began.
     pub since: u64,
+    /// The NUMA node it is bound to.
+    #[serde(default)]
+    pub node: Option<u32>,
 }
 
 impl Status {
@@ -83,6 +111,10 @@ impl Status {
             updated: unix_now(),
             problem: None,
             update: None,
+            reloading: None,
+            change: None,
+            restart: None,
+            numa: None,
             max_runners: g.max_runners,
             memory_mib: 0,
             memory_budget_mib: g.memory_budget_mib,
@@ -112,9 +144,8 @@ pub fn clear(state_dir: &Path) {
     let _ = std::fs::remove_file(file(state_dir));
 }
 
-/// Print the state of the controller. An error, so a non-zero exit, unless it is
-/// running and up to date.
-pub fn show(g: &Global) -> Result<()> {
+/// What the running controller last said. An error if none is running.
+pub fn read(g: &Global) -> Result<Status> {
     let text = match std::fs::read(file(&g.state_dir)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("the controller is not running"),
@@ -124,6 +155,13 @@ pub fn show(g: &Global) -> Result<()> {
     if !alive(status.pid) {
         bail!("the controller is not running; it last reported {} ago", age(unix_now(), status.updated));
     }
+    Ok(status)
+}
+
+/// Print the state of the controller. An error, so a non-zero exit, unless it is
+/// running and up to date.
+pub fn show(g: &Global) -> Result<()> {
+    let status = read(g)?;
     let now = unix_now();
     let text = render(&status, &last_results(&g.state_dir.join("results.jsonl")), now);
     // Not `print!`, which panics when piped into something like `head`.
@@ -190,13 +228,28 @@ fn render(status: &Status, results: &[Value], now: u64) -> String {
     if let Some(u) = &status.update {
         line(format!("update: {u}"));
     }
+    if let Some(r) = &status.restart {
+        line(format!("restart: {r}"));
+    }
+    if let Some(r) = &status.reloading {
+        line(format!("reload: {r}"));
+    } else if let Some(c) = &status.change {
+        let failed = if c.ok { "" } else { "FAILED, " };
+        line(format!("reload: {failed}{} ago: {}", age(now, c.time), c.text));
+    }
     let runners: usize = status.repos.iter().flat_map(|r| &r.pools).map(|p| p.runners.len()).sum();
     line(format!(
         "runners {runners}/{}, memory {}/{} MiB",
         status.max_runners, status.memory_mib, status.memory_budget_mib
     ));
+    if let Some(n) = &status.numa {
+        line(format!("numa: {n}"));
+    }
+    let on = |node: Option<u32>| node.map_or(String::new(), |n| format!(", node {n}"));
     for repo in &status.repos {
-        line(format!("\n{}{}", repo.name, if repo.builder { "  (builder started)" } else { "" }));
+        let builder =
+            if repo.builder { format!("  (builder started{})", on(repo.builder_node)) } else { String::new() };
+        line(format!("\n{}{builder}", repo.name));
         if let Some(e) = &repo.error {
             line(format!("  PROBLEM: {e}"));
         }
@@ -205,16 +258,20 @@ fn render(status: &Status, results: &[Value], now: u64) -> String {
                 Some(t) if t > now => format!(", PAUSED for {} after failures", age(t, now)),
                 _ => String::new(),
             };
-            line(format!(
-                "  {}: {} of max {}, min_idle {}, {} queued{paused}",
-                pool.label,
-                pool.runners.len(),
-                pool.max,
-                pool.min_idle,
-                pool.queued
-            ));
+            if pool.max == 0 {
+                line(format!("  {}: {} left from before the reload", pool.label, pool.runners.len()));
+            } else {
+                line(format!(
+                    "  {}: {} of max {}, min_idle {}, {} queued{paused}",
+                    pool.label,
+                    pool.runners.len(),
+                    pool.max,
+                    pool.min_idle,
+                    pool.queued
+                ));
+            }
             for r in &pool.runners {
-                line(format!("    {:<9} {:>7}  {}", r.phase, age(now, r.since), r.name));
+                line(format!("    {:<9} {:>7}  {}{}", r.phase, age(now, r.since), r.name, on(r.node)));
             }
         }
     }
@@ -244,17 +301,27 @@ mod tests {
         s.updated = 8000;
         s.memory_mib = 4096;
         s.update = Some("9.9.9 is available".into());
+        s.restart = Some("waiting for 1 job(s)".into());
+        s.numa = Some("node 0 has 2 vCPUs".into());
+        s.change = Some(Change { seq: 1, time: 7705, ok: false, text: "no such file".into() });
         s.repos.push(Repo {
             name: "alice/app".into(),
             error: Some("listing runners: 401 Unauthorized".into()),
             builder: true,
+            builder_node: Some(0),
             pools: vec![Pool {
                 label: "mvos".into(),
                 min_idle: 1,
                 max: 4,
                 queued: 2,
                 paused_until: Some(8045),
-                runners: vec![Runner { name: "mvos-aa-3-bb".into(), slot: 3, phase: "busy".into(), since: 7700 }],
+                runners: vec![Runner {
+                    name: "mvos-aa-3-bb".into(),
+                    slot: 3,
+                    phase: "busy".into(),
+                    since: 7700,
+                    node: Some(1),
+                }],
             }],
         });
         s
@@ -271,11 +338,14 @@ mod tests {
             "running, up 1h56m",
             "updated 5s ago",
             "update: 9.9.9 is available",
+            "restart: waiting for 1 job(s)",
+            "reload: FAILED, 5m ago: no such file",
             "runners 1/8, memory 4096/32768 MiB",
-            "alice/app  (builder started)",
+            "numa: node 0 has 2 vCPUs",
+            "alice/app  (builder started, node 0)",
             "PROBLEM: listing runners: 401",
             "mvos: 1 of max 4, min_idle 1, 2 queued, PAUSED for 40s",
-            "busy           5m  mvos-aa-3-bb",
+            "busy           5m  mvos-aa-3-bb, node 1",
             "16m ago  alice/app mvos  not passed (failure)  mvos-aa-1-cc",
         ] {
             assert!(shown.contains(expected), "{expected:?} is missing from:\n{shown}");

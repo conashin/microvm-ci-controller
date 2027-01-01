@@ -5,7 +5,9 @@ mod config;
 mod images;
 mod manager;
 mod net;
+mod numa;
 mod provider;
+mod reload;
 mod runner;
 mod scheduler;
 mod selftest;
@@ -17,18 +19,20 @@ mod vm;
 mod webhook;
 
 use std::collections::BTreeSet;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
-use crate::config::{Config, RestoreMode};
+use crate::config::{Config, Numa, RestoreMode};
+use crate::reload::Order;
 use crate::runner::Shared;
 use crate::status::{State, Status};
 
-const USAGE: &str = "usage: mvos-controller [--config FILE] <run | status | bake | selftest | check-config | cleanup>";
+const USAGE: &str = "usage: mvos-controller [--config FILE] <run | status | reload | restart | bake | selftest | check-config | cleanup>";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -46,36 +50,39 @@ async fn main() -> Result<()> {
                 println!("mvos-controller {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "run" | "status" | "bake" | "selftest" | "check-config" | "cleanup" if command.is_none() => {
+            "run" | "status" | "reload" | "restart" | "bake" | "selftest" | "check-config" | "cleanup"
+                if command.is_none() =>
+            {
                 command = Some(a)
             }
             _ => bail!("{USAGE}"),
         }
     }
     let command = command.context(USAGE)?;
-    let cfg = Config::load(&path)?;
-    if matches!(command.as_str(), "run" | "bake" | "selftest" | "check-config") {
-        require_nested_kvm(&cfg)?;
-    }
-    if command == "check-config" {
-        for app in cfg.repos.iter().filter_map(|r| r.github_app.as_ref()) {
-            auth::App::new(app)?;
+    let cfg = match command.as_str() {
+        "check-config" | "reload" | "restart" => load_checked(&path)?,
+        _ => Config::load(&path)?,
+    };
+    match command.as_str() {
+        "check-config" => {
+            println!("{}: ok, {} repo(s)", path.display(), cfg.repos.len());
+            return Ok(());
         }
-        println!("{}: ok, {} repo(s)", path.display(), cfg.repos.len());
-        return Ok(());
-    }
-    if command == "status" {
-        return status::show(&cfg.global);
+        "status" => return status::show(&cfg.global),
+        "reload" => return reload::request(&cfg.global, Order::Reload).await,
+        "restart" => return reload::request(&cfg.global, Order::Restart).await,
+        "cleanup" => {}
+        _ => require_nested_kvm(&cfg)?,
     }
 
-    let _lock = lock(&cfg.global.state_dir)?;
+    let lock = lock(&cfg.global.state_dir)?;
     cleanup_host(&cfg).await;
     if command == "cleanup" {
         return Ok(());
     }
     net::require_firewall().await?;
     if cfg.global.cgroups {
-        cgroup::delegate(Path::new(cgroup::ROOT))?;
+        cgroup::delegate(Path::new(cgroup::ROOT), cfg.global.numa == Numa::Auto)?;
     }
     let started = sys::unix_now();
     if command == "run" {
@@ -88,7 +95,7 @@ async fn main() -> Result<()> {
     }
     if command == "bake" || shared.cfg.global.restore == RestoreMode::Snapshot {
         for flavor in flavors(&shared) {
-            shared.images.bake(flavor, shared.bake_slot()).await?;
+            shared.images.bake(flavor, shared.bake_slot).await?;
         }
     }
     if command == "bake" {
@@ -108,14 +115,52 @@ async fn main() -> Result<()> {
     }
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
-    manager::Manager::new(shared, started, news)
-        .run(nudge, async move {
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut usr1 = signal(SignalKind::user_defined1())?;
+    let (orders_tx, orders) = mpsc::channel(8);
+    tokio::spawn(async move {
+        loop {
+            let order = tokio::select! {
+                _ = hup.recv() => Order::Reload,
+                _ = usr1.recv() => Order::Restart,
+            };
+            if orders_tx.send(order).await.is_err() {
+                return;
+            }
+        }
+    });
+    let end = manager::Manager::new(shared, started, news, Box::new(move || load_checked(&path)))
+        .run(nudge, orders, async move {
             tokio::select! {
                 _ = term.recv() => {}
                 _ = int.recv() => {}
             }
         })
-        .await
+        .await?;
+    drop(lock);
+    match end {
+        manager::End::Stop => Ok(()),
+        // In place: the supervisor counts how often it has to start this again,
+        // and gives up after a while.
+        manager::End::Restart => {
+            let mut args = std::env::args_os();
+            let program = args.next().context("no program name")?;
+            Err(std::process::Command::new(program).args(args).exec()).context("starting again")
+        }
+    }
+}
+
+/// The configuration, if the controller could run with it.
+fn load_checked(path: &Path) -> Result<Config> {
+    let cfg = Config::load(path)?;
+    require_nested_kvm(&cfg)?;
+    for app in cfg.repos.iter().filter_map(|r| r.github_app.as_ref()) {
+        auth::App::new(app)?;
+    }
+    for file in cfg.repos.iter().filter_map(|r| r.token_file.as_ref()) {
+        provider::read_token(file)?;
+    }
+    Ok(cfg)
 }
 
 /// A pool with `nested_virtualization` needs a host whose KVM offers it. Without
@@ -159,17 +204,19 @@ async fn build_shared(cfg: Config, online: bool) -> Result<Arc<Shared>> {
     // Baking needs no platform or storage credentials.
     if online {
         for repo in &cfg.repos {
-            clients.push(provider::Client::new(repo)?);
+            clients.push(Arc::new(provider::Client::new(repo)?));
         }
         if let Some(s) = &cfg.storage {
             let s = storage::Store::new(s)?;
             for repo in &cfg.repos {
                 s.ensure_bucket(&repo.slug()).await?;
             }
-            store = Some(s);
+            store = Some(Arc::new(s));
         }
     }
-    Ok(Arc::new(Shared { cfg, images, clients, store, host_id }))
+    let bake_slot = cfg.repos.len() as u32;
+    let builder_slots = (0..bake_slot).collect();
+    Ok(Arc::new(Shared { cfg, images: Arc::new(images), clients, store, host_id, builder_slots, bake_slot }))
 }
 
 /// Only one controller may own the state directory.

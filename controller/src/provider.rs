@@ -36,6 +36,8 @@ pub enum Credential {
 /// A queued job, identified by the labels it asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueuedJob {
+    /// Unix time, if the platform says so.
+    pub created: Option<u64>,
     pub labels: Vec<String>,
 }
 
@@ -71,6 +73,8 @@ struct RawJob {
     #[serde(default)]
     status: String,
     #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
     conclusion: Option<String>,
     #[serde(default)]
     labels: Option<Vec<String>>,
@@ -79,6 +83,11 @@ struct RawJob {
     #[serde(default)]
     runner_id: Option<u64>,
 }
+fn unix_time(rfc3339: &str) -> Option<u64> {
+    let time = time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339).ok()?;
+    u64::try_from(time.unix_timestamp()).ok()
+}
+
 #[derive(Deserialize)]
 struct RunList {
     workflow_runs: Vec<Run>,
@@ -138,10 +147,16 @@ impl Cache {
     }
 }
 
-fn read_token(file: &Path) -> Result<String> {
+pub fn read_token(file: &Path) -> Result<String> {
     let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let token = text.trim();
     ensure!(!token.is_empty(), "{} is empty", file.display());
+    // Pasted with something else, such as a second line or a terminal's own codes.
+    ensure!(
+        token.chars().all(|c| c.is_ascii_graphic()),
+        "{} has spaces, line breaks or control characters inside; it must hold nothing but the token",
+        file.display()
+    );
     Ok(token.to_string())
 }
 
@@ -415,7 +430,10 @@ impl Client {
             .into_iter()
             // Others wait for an approval or for another job, not for a runner.
             .filter(|j| j.status == "queued")
-            .map(|j| QueuedJob { labels: j.labels.unwrap_or_default() })
+            .map(|j| QueuedJob {
+                created: j.created_at.as_deref().and_then(unix_time),
+                labels: j.labels.unwrap_or_default(),
+            })
             .collect())
     }
 
@@ -544,6 +562,23 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
 
+    #[test]
+    fn a_token_file_holds_only_the_token() {
+        let file = std::env::temp_dir().join(format!("mvos-token-test-{}", std::process::id()));
+        let read = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            read_token(&file).map_err(|e| e.to_string())
+        };
+        assert_eq!(read("github_pat_1a\r\n").unwrap(), "github_pat_1a");
+        for bad in ["one\ntwo\n", "\x1b[200~one\x1b[201~\n", "one two", "\u{feff}one"] {
+            let error = read(bad).unwrap_err();
+            assert!(error.contains("nothing but the token") && !error.contains("one"), "{error}");
+        }
+        assert!(read("\n").unwrap_err().contains("is empty"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(read_token(&file).is_err());
+    }
+
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
     }
@@ -579,7 +614,7 @@ mod tests {
                 "/repos/alice/app/actions/runs/{id}/jobs",
                 get(|Path(_): Path<u64>| async {
                     Json(json!({"jobs": [
-                        {"status": "queued", "labels": ["mvos"]},
+                        {"status": "queued", "labels": ["mvos"], "created_at": "2027-01-01T00:00:00Z"},
                         {"status": "completed", "conclusion": "success", "labels": ["mvos"], "runner_name": "r1"},
                     ]}))
                 }),
@@ -836,6 +871,16 @@ mod tests {
         let jit = Credential::GithubJit(String::new());
         assert_eq!(client.job_conclusion("last", &jit, Some("61")).await.unwrap().as_deref(), Some("failure"));
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn job_times_are_read_in_every_zone() {
+        // Gitea uses its own zone.
+        for text in ["2027-01-01T00:00:00Z", "2027-01-01T08:00:00+08:00"] {
+            assert_eq!(unix_time(text), Some(1_798_761_600), "{text}");
+        }
+        assert_eq!(unix_time("0001-01-01T00:00:00Z"), None);
+        assert_eq!(unix_time("yesterday"), None);
     }
 
     #[test]

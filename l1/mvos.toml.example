@@ -8,6 +8,7 @@ memory_budget_mib = 32768       # guest RAM the controller may hand out
 # scale_down_delay_seconds = 120
 # idle_max_age_minutes = 360
 # dns = ["1.1.1.1", "8.8.8.8"]
+# numa = "auto"                 # experimental: keep each VM on the CPUs of one socket
 # Where jobs and builders pull Docker Hub images from first:
 #   "off"    straight from Docker Hub (default)
 #   "local"  this host's pull-through cache

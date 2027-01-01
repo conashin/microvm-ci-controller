@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub global: Global,
@@ -18,6 +18,15 @@ pub struct Config {
     pub update: Option<Update>,
     #[serde(rename = "repo")]
     pub repos: Vec<Repo>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Numa {
+    /// VMs run on any processor.
+    Off,
+    /// Each VM runs on the processors of one node, if this host has several.
+    Auto,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
@@ -88,7 +97,7 @@ impl RegistryMirror {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Global {
     pub max_runners: u32,
@@ -102,6 +111,7 @@ pub struct Global {
     pub restore: RestoreMode,
     pub registry_mirror: RegistryMirror,
     pub cgroups: bool,
+    pub numa: Numa,
     pub uid_base: u32,
     pub poll_seconds: u64,
     pub start_timeout_seconds: u64,
@@ -124,6 +134,7 @@ impl Default for Global {
             restore: RestoreMode::Snapshot,
             registry_mirror: RegistryMirror::Off,
             cgroups: true,
+            numa: Numa::Off,
             uid_base: 20000,
             poll_seconds: 10,
             start_timeout_seconds: 180,
@@ -134,7 +145,7 @@ impl Default for Global {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Storage {
     /// Address guests and the controller use, e.g. `http://10.255.0.1:9000`.
@@ -156,7 +167,7 @@ fn default_alias() -> String {
     "mvos".into()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Builder {
     pub vcpus: u8,
@@ -177,7 +188,7 @@ fn default_builder_idle() -> u64 {
     30
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Webhook {
     pub listen: String,
@@ -185,7 +196,7 @@ pub struct Webhook {
 }
 
 /// Looking for new releases of mvos; nothing does without this section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Update {
     /// Install them too, instead of only showing them in `status`.
@@ -210,7 +221,7 @@ pub enum ProviderKind {
     Gitea,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Repo {
     /// `owner/repo`
@@ -229,7 +240,7 @@ pub struct Repo {
     pub pools: Vec<Pool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubApp {
     /// Its client ID or its App ID.
@@ -252,6 +263,11 @@ fn number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D:
 }
 
 impl Repo {
+    /// No longer in `mvos.toml`, but not finished (see reload.rs).
+    pub fn leaving(&self) -> bool {
+        self.pools.iter().all(Pool::leaving)
+    }
+
     /// Stable, S3-safe identifier derived from `owner/repo` (bucket name, file names).
     pub fn slug(&self) -> String {
         let mut base: String =
@@ -262,7 +278,7 @@ impl Repo {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pool {
     /// Workflows select this pool with `runs-on: <label>`.
@@ -280,6 +296,13 @@ pub struct Pool {
     /// Let jobs of this pool run VMs of their own (`/dev/kvm`).
     #[serde(default)]
     pub nested_virtualization: bool,
+}
+
+impl Pool {
+    /// Takes no new runners. `mvos.toml` cannot say that.
+    pub fn leaving(&self) -> bool {
+        self.max == 0
+    }
 }
 
 fn default_job_timeout() -> u64 {
@@ -302,6 +325,7 @@ impl Config {
         let g = &self.global;
         ensure!(g.max_runners > 0, "global.max_runners must be at least 1");
         ensure!(g.poll_seconds > 0, "global.poll_seconds must be at least 1");
+        ensure!(g.numa == Numa::Off || g.cgroups, "global.numa = \"auto\" needs cgroups = true");
         if let Some(u) = &self.update {
             ensure!((1..=720).contains(&u.check_hours), "update.check_hours must be 1..=720");
             ensure!(u.idle_minutes <= 1440, "update.idle_minutes must be at most 1440");

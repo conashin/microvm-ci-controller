@@ -202,6 +202,12 @@ wait_for 700 "a warm runner after the upgrade" idle
 workflow 3
 wait_for 900 "the third job to pass the gate" passed_jobs 3
 pass "job passes after an upgrade"
+check "a reload finds nothing to do" vm 'mvos-controller reload | grep -qx "nothing has changed"'
+before=$(vm 'jq .started /var/lib/mvos/status.json')
+check "a restart is accepted" vm 'mvos-controller restart'
+wait_for 300 "the controller to start over" vm "[ \$(jq .started /var/lib/mvos/status.json) -gt $before ] && mvos-controller status"
+check "the service is still supervised" vm 'rc-service mvos-controller status'
+wait_for 300 "a warm runner after the restart" idle
 if [ -n "$lxc" ]; then
   echo "== automatic updates: a release that works, then one that does not"
   # Copies of this bundle with other version numbers. Only GitHub and the

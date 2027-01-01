@@ -13,6 +13,7 @@ use crate::certs::{self, Bundle};
 use crate::config::{Config, ProviderKind, RestoreMode};
 use crate::images::{self, Flavor, Images};
 use crate::net;
+use crate::numa::Place;
 use crate::provider::{Client, Credential};
 use crate::storage::Store;
 use crate::sys::unix_now;
@@ -23,27 +24,28 @@ const REFRESH: Duration = Duration::from_secs(3600);
 
 pub struct Shared {
     pub cfg: Config,
-    pub images: Images,
-    pub clients: Vec<Client>,
-    pub store: Option<Store>,
+    pub images: Arc<Images>,
+    /// One per repo.
+    pub clients: Vec<Arc<Client>>,
+    pub store: Option<Arc<Store>>,
     pub host_id: String,
+    /// One per repo, for as long as it is there: its certificates name the address.
+    pub builder_slots: Vec<u32>,
+    pub bake_slot: u32,
 }
 
 impl Shared {
-    /// Builders take the first slots, one per repo; then the bake slot.
     pub fn builder_slot(&self, repo: usize) -> u32 {
-        repo as u32
+        self.builder_slots[repo]
     }
-    pub fn bake_slot(&self) -> u32 {
-        self.cfg.repos.len() as u32
-    }
-    pub fn first_runner_slot(&self) -> u32 {
-        self.bake_slot() + 1
+
+    /// Whether this slot is not for runners.
+    pub fn reserves(&self, slot: u32) -> bool {
+        slot == self.bake_slot || self.builder_slots.contains(&slot)
     }
 
     pub fn flavor(&self, repo: usize, pool: usize) -> Flavor {
-        let p = &self.cfg.repos[repo].pools[pool];
-        Flavor { vcpus: p.vcpus, memory_mib: p.memory_mib, disk_gib: p.disk_gib, nested: p.nested_virtualization }
+        Flavor::of(&self.cfg.repos[repo].pools[pool])
     }
 
     fn certs(&self, repo: usize) -> Result<Bundle> {
@@ -75,6 +77,8 @@ pub struct RunnerSpec {
     pub name: String,
     /// The platform's id of the runner, set as soon as it has one.
     pub provider_id: Arc<OnceLock<u64>>,
+    /// Anywhere if there is none.
+    pub place: Option<Place>,
 }
 
 struct Outcome {
@@ -160,7 +164,7 @@ async fn serve(
         (shared.images.blank_disk(flavor.disk_gib).await?, PathBuf::new(), PathBuf::new())
     };
     let disks = Disks { scratch: &scratch, cache: None, snapshot: restoring.then_some((&mem, &state)) };
-    let mut vm = Vm::spawn(g, spec.slot, flavor.size(), disks, false).await?;
+    let mut vm = Vm::spawn(g, spec.slot, flavor.size(), disks, false, spec.place.as_ref()).await?;
 
     let result = async {
         if shared.cfg.builder.is_some() {
@@ -364,6 +368,7 @@ async fn settle(shared: &Shared, spec: &RunnerSpec, outcome: &Outcome) {
         "time": unix_now(), "repo": repo.name, "pool": repo.pools[spec.pool].label, "runner": spec.name,
         "run_id": outcome.run_id, "conclusion": conclusion, "runner_exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out, "seconds": seconds, "passed": passed, "artifacts_promoted": promoted,
+        "node": spec.place.as_ref().map(|p| p.node),
     });
     tracing::info!(target: "gate", "{verdict}");
     let log = shared.cfg.global.state_dir.join("results.jsonl");
@@ -383,15 +388,25 @@ fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
 }
 
 /// Run one repository's BuildKit VM until told to stop or it dies.
-pub async fn run_builder(shared: Arc<Shared>, repo: usize, mut control: watch::Receiver<Control>) {
-    if let Err(e) = serve_builder(&shared, repo, &mut control).await {
+pub async fn run_builder(
+    shared: Arc<Shared>,
+    repo: usize,
+    place: Option<Place>,
+    mut control: watch::Receiver<Control>,
+) {
+    if let Err(e) = serve_builder(&shared, repo, place.as_ref(), &mut control).await {
         tracing::error!(repo = shared.cfg.repos[repo].name, "builder: {e:#}");
         // Hold the slot briefly so a broken builder is not restarted in a tight loop.
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
 }
 
-async fn serve_builder(shared: &Shared, repo: usize, control: &mut watch::Receiver<Control>) -> Result<()> {
+async fn serve_builder(
+    shared: &Shared,
+    repo: usize,
+    place: Option<&Place>,
+    control: &mut watch::Receiver<Control>,
+) -> Result<()> {
     let g = &shared.cfg.global;
     let b = shared.cfg.builder.as_ref().context("no [builder] section")?;
     let slug = shared.cfg.repos[repo].slug();
@@ -411,7 +426,7 @@ async fn serve_builder(shared: &Shared, repo: usize, control: &mut watch::Receiv
     let blank = shared.images.blank_disk(2).await?;
     let disks = Disks { scratch: &blank, cache: Some(&cache), snapshot: None };
     let slot = shared.builder_slot(repo);
-    let mut vm = Vm::spawn(g, slot, size, disks, true).await?;
+    let mut vm = Vm::spawn(g, slot, size, disks, true, place).await?;
     let result = async {
         vm.boot(size, true, b.free_page_reporting).await?;
         images::wait_ready(&mut vm, Duration::from_secs(g.start_timeout_seconds)).await?;
