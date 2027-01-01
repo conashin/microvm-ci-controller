@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "mvos-controller"
-version = "0.5.0"
+version = "0.5.0-rc.1"
 dependencies = [
  "anyhow",
  "axum",
