@@ -16,7 +16,12 @@ grep -v '^#' versions.lock | while read -r name version sha url; do
   out=.cache/dl/${url##*/}
   if [ ! -f "$out" ] || ! echo "$sha  $out" | sha256sum -c - >/dev/null 2>&1; then
     echo "fetch $name $version"
-    curl -fsSL --retry 3 -o "$out.part" "$url"
+    # Gitea has the same files in a second place, for when gitea.com is down.
+    mirror=$(echo "$url" | sed 's|^https://gitea.com/gitea/runner/releases/download/v|https://dl.gitea.com/gitea-runner/|')
+    if ! curl -fsSL --retry 3 -o "$out.part" "$url"; then
+      [ "$mirror" != "$url" ] || exit 1
+      curl -fsSL --retry 3 -o "$out.part" "$mirror"
+    fi
     echo "$sha  $out.part" | sha256sum -c - >/dev/null || { echo "checksum mismatch: $name" >&2; exit 1; }
     mv "$out.part" "$out"
   fi
