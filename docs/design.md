@@ -119,7 +119,7 @@ Firecracker 不會自行隱藏 CPU 的虛擬化功能：宿主的 KVM 開著 `ne
 - **宿主檢查**：有 pool 要用而宿主的 `nested` 沒開，控制器（與 `check-config`、`selftest`）直接報錯，不讓 job 到執行時才發現。
 - **驗證**：`selftest` 與 CI-Gate 在 guest 裡以 `guest/kvm-check` 開一台最小的 VM；端對端測試另外在 job 的 Docker 容器裡用 QEMU 開 Linux，並確認一般 pool 載入不了 KVM。
 
-## NUMA
+## NUMA（實驗性）
 
 `[global] numa = "auto"`（預設 `"off"`）讓每台 VM 只在一個 NUMA 節點的 CPU 上執行，避免 vCPU 跨 socket 遊走。
 
@@ -129,6 +129,7 @@ Firecracker 不會自行隱藏 CPU 的虛擬化功能：宿主的 KVM 開著 `ne
 - **選擇**：先排除 CPU 數或記憶體放不下的節點，再選 vCPU 對 CPU 比例最低的；Builder 所在節點的比例只高出 0.25 以內時，優先選它。都放不下就不綁定，不讓 job 多等；選中的節點 vCPU 已多於 CPU、而其他節點較空時也不綁定。
 - **只綁 CPU，不綁記憶體**：Linux 預設從執行緒所在的節點配置記憶體，滿了才用別的節點。若再設 `cpuset.mems`，該節點用完時 kernel 會直接砍掉 VM。
 - **不綁定個別 vCPU，也不搬動執行中的 VM**：runner 用完即丟，新的 VM 自然流向較空的節點。
+- **尚無證據顯示較快**：實測反而較慢，所以預設關閉。可能的原因是閒置的 Builder 仍以全部 vCPU 計入所在節點，runner 因此擠到其他節點。
 - **限制**：快照分頁由多台 VM 共用，留在最先讀入它的節點；Firecracker 不會把拓樸告訴 guest；控制器看不到宿主上其他 VM 的 CPU 負載。
 
 ## 狀態查詢

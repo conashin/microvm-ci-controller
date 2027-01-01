@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.6.0-rc.2.tar.gz /root/mvos-0.6.0-rc.2.tar.gz
+pct push 101 mvos-0.6.0.tar.gz /root/mvos-0.6.0.tar.gz
 pct enter 101
 . /etc/profile                    # 在容器裡執行：pct enter 的 PATH 少了 /usr/local/bin；接著照第 2 節安裝
 ```
@@ -54,7 +54,7 @@ pct enter 101
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.6.0-rc.2.tar.gz && cd mvos-0.6.0-rc.2
+tar -xzf mvos-0.6.0.tar.gz && cd mvos-0.6.0
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -120,13 +120,14 @@ mvos-controller status            # 詳細記錄在 /var/log/mvos/controller.log
 Builder 會把用完的閒置記憶體還給 L1（guest 的 page cache 除外；閒置超過 `idle_timeout_minutes` 關機才全部釋放）。
 若 builder 開機或 build 出現異常，可在 `[builder]` 設 `free_page_reporting = false` 關閉。
 
-### 多 socket 主機（NUMA）
+### 多 socket 主機（NUMA，實驗性）
 
 在 `[global]` 加上 `numa = "auto"`，再執行 `mvos-controller restart`：每台 VM 會固定在單一 NUMA 節點的 CPU 上。預設 `"off"`。
 
 - L1 是 LXC 時，容器要有 `cpuset` 控制器，並拿到多個節點的 CPU。L1 是 VM 時，PVE 要把 NUMA 拓樸交給它，否則只看得到一個節點。
 - `mvos-controller status` 會列出各節點的 vCPU 數與每台 VM 所在的節點；沒有綁定時顯示原因。
-- 是否變快因工作而異。`results.jsonl` 每筆都有 `node`（沒綁定為 `null`）與 `seconds`，開關各跑一段時間，再比較同一個 workflow 的耗時。
+- **未必較快**：實測中沒有變快，反而較慢。開啟前請先比較，沒有明顯改善就維持 `"off"`。
+- 比較方法：`results.jsonl` 每筆都有 `node`（沒綁定為 `null`）與 `seconds`，開關各跑一段時間，再比較同一個 workflow 的耗時。
 
 ### 映像快取（pull-through mirror）
 
