@@ -125,7 +125,8 @@ Firecracker 不會自行隱藏 CPU 的虛擬化功能：宿主的 KVM 開著 `ne
 
 - **節點**：每輪讀 `/sys/devices/system/node`，與容器的 `cpuset.cpus.effective`、`cpuset.mems.effective` 取交集，所以容器的 CPU 範圍改變也會跟上。
   只有一個節點或沒有 `cpuset` 控制器時不綁定，原因顯示在 `status`。
-- **選擇**：先排除 CPU 數或記憶體放不下的節點，再選 vCPU 對 CPU 比例最低的；Builder 所在節點的比例只高出 0.25 以內時，優先選它。都放不下就不綁定，不讓 job 多等。
+  只有記憶體、沒有 CPU 的節點，併入距離最近的 CPU 節點計算；距離相同時併入記憶體最少的（有些韌體會把某個 socket 的大部分記憶體列成這種節點）。
+- **選擇**：先排除 CPU 數或記憶體放不下的節點，再選 vCPU 對 CPU 比例最低的；Builder 所在節點的比例只高出 0.25 以內時，優先選它。都放不下就不綁定，不讓 job 多等；選中的節點 vCPU 已多於 CPU、而其他節點較空時也不綁定。
 - **只綁 CPU，不綁記憶體**：Linux 預設從執行緒所在的節點配置記憶體，滿了才用別的節點。若再設 `cpuset.mems`，該節點用完時 kernel 會直接砍掉 VM。
 - **不綁定個別 vCPU，也不搬動執行中的 VM**：runner 用完即丟，新的 VM 自然流向較空的節點。
 - **限制**：快照分頁由多台 VM 共用，留在最先讀入它的節點；Firecracker 不會把拓樸告訴 guest；控制器看不到宿主上其他 VM 的 CPU 負載。

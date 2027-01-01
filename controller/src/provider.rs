@@ -147,10 +147,16 @@ impl Cache {
     }
 }
 
-fn read_token(file: &Path) -> Result<String> {
+pub fn read_token(file: &Path) -> Result<String> {
     let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let token = text.trim();
     ensure!(!token.is_empty(), "{} is empty", file.display());
+    // Pasted with something else, such as a second line or a terminal's own codes.
+    ensure!(
+        token.chars().all(|c| c.is_ascii_graphic()),
+        "{} has spaces, line breaks or control characters inside; it must hold nothing but the token",
+        file.display()
+    );
     Ok(token.to_string())
 }
 
@@ -555,6 +561,23 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
     use axum::{Json, Router};
+
+    #[test]
+    fn a_token_file_holds_only_the_token() {
+        let file = std::env::temp_dir().join(format!("mvos-token-test-{}", std::process::id()));
+        let read = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            read_token(&file).map_err(|e| e.to_string())
+        };
+        assert_eq!(read("github_pat_1a\r\n").unwrap(), "github_pat_1a");
+        for bad in ["one\ntwo\n", "\x1b[200~one\x1b[201~\n", "one two", "\u{feff}one"] {
+            let error = read(bad).unwrap_err();
+            assert!(error.contains("nothing but the token") && !error.contains("one"), "{error}");
+        }
+        assert!(read("\n").unwrap_err().contains("is empty"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(read_token(&file).is_err());
+    }
 
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()

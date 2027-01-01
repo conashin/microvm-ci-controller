@@ -157,6 +157,9 @@ fn load_checked(path: &Path) -> Result<Config> {
     for app in cfg.repos.iter().filter_map(|r| r.github_app.as_ref()) {
         auth::App::new(app)?;
     }
+    for file in cfg.repos.iter().filter_map(|r| r.token_file.as_ref()) {
+        provider::read_token(file)?;
+    }
     Ok(cfg)
 }
 

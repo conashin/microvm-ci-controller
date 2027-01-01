@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.6.0-rc.1.tar.gz /root/mvos-0.6.0-rc.1.tar.gz
+pct push 101 mvos-0.6.0-rc.2.tar.gz /root/mvos-0.6.0-rc.2.tar.gz
 pct enter 101
 . /etc/profile                    # 在容器裡執行：pct enter 的 PATH 少了 /usr/local/bin；接著照第 2 節安裝
 ```
@@ -54,7 +54,7 @@ pct enter 101
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.6.0-rc.1.tar.gz && cd mvos-0.6.0-rc.1
+tar -xzf mvos-0.6.0-rc.2.tar.gz && cd mvos-0.6.0-rc.2
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -70,7 +70,7 @@ mvos-controller selftest
 
 ## 3. 設定 Repo
 
-編輯 `/etc/mvos/mvos.toml`（範例內有註解）。token 檔與私鑰檔權限 600。
+編輯 `/etc/mvos/mvos.toml`（範例內有註解）。token 檔與私鑰檔權限 600；token 檔只放 token 本身，`check-config` 會檢查。
 
 - **GitHub**：fine-grained token，僅選需要的 Repo，權限 `Administration: Read and write`、`Actions: Read`。
   - **或用 GitHub App**（見下），不必定期更換 token；每個 Repo 在 `token_file` 與 `github_app` 之間擇一。

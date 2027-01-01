@@ -49,17 +49,22 @@ pub fn read(nodes: &Path, root: &Path) -> Result<Vec<Node>> {
     ensure!(has_cpuset, "this host has no cpuset cgroup controller");
     let cpus = parse_list(&text(&root.join("cpuset.cpus.effective"))?)?;
     let mems = parse_list(&text(&root.join("cpuset.mems.effective"))?)?;
-    let mut all = Vec::new();
+    let mut ids = Vec::new();
     for entry in fs::read_dir(nodes).with_context(|| format!("reading {}", nodes.display()))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|n| n.strip_prefix("node")?.parse().ok()) else { continue };
-        let own = parse_list(&text(&entry.path().join("cpulist"))?)?;
-        let own: BTreeSet<u32> = own.intersection(&cpus).copied().collect();
-        if own.is_empty() || !mems.contains(&id) {
+        let name = entry?.file_name();
+        ids.extend(name.to_str().and_then(|n| n.strip_prefix("node")?.parse::<u32>().ok()));
+    }
+    ids.sort();
+    let mut all = Vec::new();
+    let mut bare = Vec::new();
+    for &id in &ids {
+        let dir = nodes.join(format!("node{id}"));
+        let own = parse_list(&text(&dir.join("cpulist"))?)?;
+        let usable: BTreeSet<u32> = own.intersection(&cpus).copied().collect();
+        if !mems.contains(&id) || (usable.is_empty() && !own.is_empty()) {
             continue;
         }
-        let info = text(&entry.path().join("meminfo"))?;
+        let info = text(&dir.join("meminfo"))?;
         // Node 0 MemTotal:       65831152 kB
         let mib = |key: &str| {
             let line = info.lines().find_map(|l| l.split_once(&format!(" {key}:")))?;
@@ -67,9 +72,22 @@ pub fn read(nodes: &Path, root: &Path) -> Result<Vec<Node>> {
         };
         let memory_mib = mib("MemTotal").with_context(|| format!("node {id} does not tell its memory"))?;
         let free = mib("MemFree").unwrap_or(0) + mib("FilePages").unwrap_or(0);
-        all.push(Node { id, cpus: own, memory_mib, free_mib: free.saturating_sub(mib("Shmem").unwrap_or(0)) });
+        let node = Node { id, cpus: usable, memory_mib, free_mib: free.saturating_sub(mib("Shmem").unwrap_or(0)) };
+        if own.is_empty() { bare.push(node) } else { all.push(node) }
     }
-    all.sort_by_key(|n| n.id);
+    // Memory without processors serves those next to it. Some firmware puts most of
+    // a socket's memory in such a node and calls it equally far from all others:
+    // then it belongs to the one that is short of memory.
+    let own: Vec<u64> = all.iter().map(|n| n.memory_mib).collect();
+    for b in bare {
+        let row = text(&nodes.join(format!("node{}/distance", b.id))).unwrap_or_default();
+        let row: Vec<u32> = row.split_whitespace().filter_map(|d| d.parse().ok()).collect();
+        let distance =
+            |id: u32| ids.iter().position(|&i| i == id).and_then(|i| row.get(i)).copied().unwrap_or(u32::MAX);
+        let Some(i) = (0..all.len()).min_by_key(|&i| (distance(all[i].id), own[i])) else { continue };
+        all[i].memory_mib += b.memory_mib;
+        all[i].free_mib += b.free_mib;
+    }
     ensure!(all.len() > 1, "this host has only one NUMA node");
     Ok(all)
 }
@@ -78,15 +96,19 @@ pub fn read(nodes: &Path, root: &Path) -> Result<Vec<Node>> {
 /// `near` wins if it is not much fuller. `None` if the VM fits nowhere: it may
 /// then run anywhere.
 pub fn place(nodes: &[Node], loads: &[Load], vcpus: u32, memory_mib: u64, near: Option<u32>) -> Option<Place> {
-    let fullness = |n: &Node| {
-        let on = || loads.iter().filter(|l| l.node == n.id);
+    let on = |id: u32| loads.iter().filter(move |l| l.node == id);
+    let fullness = |n: &Node| (on(n.id).map(|l| l.vcpus).sum::<u32>() + vcpus) as f64 / n.cpus.len() as f64;
+    let fits = |n: &Node| {
         // VMs that have just started have not taken their memory yet.
-        let promised = on().map(|l| l.memory_mib).sum::<u64>() + memory_mib;
-        let fits = n.cpus.len() >= vcpus as usize && promised <= n.memory_mib && memory_mib <= n.free_mib;
-        fits.then(|| (on().map(|l| l.vcpus).sum::<u32>() + vcpus) as f64 / n.cpus.len() as f64)
+        let promised = on(n.id).map(|l| l.memory_mib).sum::<u64>() + memory_mib;
+        n.cpus.len() >= vcpus as usize && promised <= n.memory_mib && memory_mib <= n.free_mib
     };
-    let fitting: Vec<(f64, &Node)> = nodes.iter().filter_map(|n| Some((fullness(n)?, n))).collect();
+    let fitting: Vec<(f64, &Node)> = nodes.iter().filter(|n| fits(n)).map(|n| (fullness(n), n)).collect();
     let &(least, best) = fitting.iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+    // Rather on all processors than queueing for these while others are idle.
+    if least > 1.0 && nodes.iter().any(|n| fullness(n) < least) {
+        return None;
+    }
     let close = fitting.iter().find(|(f, n)| Some(n.id) == near && *f <= least + NEAR);
     let node = close.map_or(best, |c| c.1);
     Some(Place { node: node.id, cpus: format_list(&node.cpus) })
@@ -167,6 +189,25 @@ pub mod tests {
             assert!(error.contains(reason), "{error}");
             write(file, &before);
         }
+
+        // A node that is only memory, as far from one as from the other.
+        write("cpuset.mems.effective", "0-2\n");
+        write("nodes/node0/meminfo", "Node 0 MemTotal: 2048000 kB\nNode 0 MemFree: 102400 kB\n");
+        write("nodes/node2/meminfo", "Node 2 MemTotal: 65536000 kB\nNode 2 MemFree: 51200000 kB\n");
+        write("nodes/node2/cpulist", "\n");
+        let memory = || {
+            let nodes = read(&dir.join("nodes"), &dir).unwrap();
+            nodes.iter().map(|n| (n.id, n.memory_mib, n.free_mib)).collect::<Vec<_>>()
+        };
+        for row in ["20 20 10\n", "10 20 10\n"] {
+            write("nodes/node2/distance", row);
+            assert_eq!(memory(), [(0, 2000 + 64000, 100 + 50000), (1, 8192, 2560)]);
+        }
+        write("nodes/node2/distance", "20 12 10\n");
+        assert_eq!(memory(), [(0, 2000, 100), (1, 8192 + 64000, 2560 + 50000)]);
+        // One whose processors this host may not use is nobody else's.
+        write("nodes/node2/cpulist", "48-59\n");
+        assert_eq!(memory(), [(0, 2000, 100), (1, 8192, 2560)]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -187,6 +228,10 @@ pub mod tests {
         // More vCPUs than processors are fine, but not within one VM.
         assert_eq!(chosen(&nodes, &[load(0, 30, 0), load(1, 30, 0)], 12, None), Some(1));
         assert_eq!(chosen(&nodes, &[], 13, None), None);
+        // No queueing for the only node with memory while the other is idle.
+        let lopsided = [Node { memory_mib: 1024, ..nodes[0].clone() }, nodes[1].clone()];
+        assert_eq!(chosen(&lopsided, &[load(1, 10, 0)], 2, None), Some(1));
+        assert_eq!(chosen(&lopsided, &[load(1, 11, 0)], 2, None), None);
         // Memory that is promised, and memory that others have taken.
         assert_eq!(chosen(&nodes, &[load(1, 1, 7000)], 2, None), Some(0));
         nodes[0].free_mib = 1000;
