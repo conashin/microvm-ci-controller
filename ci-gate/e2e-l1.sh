@@ -365,10 +365,13 @@ echo "== recycling"
 wait_for 120 "the warm runner to return" sh -c "curl -sf -H 'Authorization: token $GITEA_TOKEN' $GITEA_URL/api/v1/repos/ci/alpha/actions/runners | jq -e '[.runners[]? | select(.status != \"offline\" and .busy == false)] | length == 1'"
 pass "a fresh idle runner is waiting again"
 
-echo "== remote mirror, on a private address"
+echo "== reload: a new repository, then another setting for it while its job runs"
 api /user/repos -d '{"name":"gamma","auto_init":true,"private":true}' >/dev/null
-kill -TERM $CTL; wait $CTL || true
-sed -i "s|^registry_mirror = .*|registry_mirror = \"http://$MIRROR_IP:5000\"|" /etc/mvos/mvos.toml
+mvos() { mvos-controller --config /etc/mvos/mvos.toml "$@"; }
+names() { api "/repos/ci/$1/actions/runners" | jq -r '.runners[]?.name' | sort | xargs; }
+started() { jq .started /var/lib/mvos/status.json; }
+alpha_runner=$(names alpha)
+# No pool has had a VM of this size: its snapshot is made meanwhile.
 cat >> /etc/mvos/mvos.toml <<EOF
 
 [[repo]]
@@ -376,28 +379,76 @@ name = "ci/gamma"
 provider = "gitea"
 api_url = "$GITEA_URL"
 token_file = "/etc/mvos/gitea-token"
+env = { STAGE = "one" }
   [[repo.pool]]
   label = "gamma"
   vcpus = 1
   memory_mib = 1024
-  disk_gib = 4
-  max = 1
+  disk_gib = 5
+  max = 2
 EOF
-RUST_LOG=info mvos-controller --config /etc/mvos/mvos.toml run >> /var/log/mvos/controller.log 2>&1 &
-CTL=$!
+snapshots=$(ls /var/lib/mvos/snapshots | wc -l)
+mvos reload > /tmp/reload 2>&1 && ok=1 || ok=0
+cat /tmp/reload
+check "the new repository is taken in" sh -c "[ $ok = 1 ] && grep -qx 'added ci/gamma' /tmp/reload"
+check "with a snapshot of its own" test "$(ls /var/lib/mvos/snapshots | wc -l)" = $((snapshots + 1))
+# Both only for their own push. The first ends when told to.
+cat > /tmp/long.yml <<'EOF'
+on:
+  push:
+    paths: [.gitea/workflows/long.yml]
+jobs:
+  long:
+    runs-on: gamma
+    steps:
+      - run: |
+          for i in $(seq 600); do
+            curl -sf -o /dev/null -H "Authorization: token ${{ github.token }}" "$GITHUB_SERVER_URL/api/v1/repos/ci/gamma/contents/go" && break
+            sleep 1
+          done
+          printf '@STAGE=%s@\n' "$STAGE"
+EOF
+push gamma .gitea/workflows/long.yml /tmp/long.yml
+wait_for 180 "the long job to run" sh -c "jq -e '.repos[] | select(.name == \"ci/gamma\").pools[].runners[] | select(.phase == \"busy\")' /var/lib/mvos/status.json"
+long_runner=$(names gamma)
+sed -i 's/STAGE = "one"/STAGE = "two"/' /etc/mvos/mvos.toml
+check "a changed setting is taken in while a job runs" sh -c "mvos-controller --config /etc/mvos/mvos.toml reload | grep -qx 'changed ci/gamma'"
+mvos status || true
+check "its job goes on" sh -c "mvos-controller --config /etc/mvos/mvos.toml status | grep -q 'gamma: 1 left from before the reload' && [ '$(names gamma)' = '$long_runner' ]"
+check "the other repository kept its runner" test "$(names alpha)" = "$alpha_runner"
+
+echo "== restart: for a remote mirror, on a private address, once the job has ended"
+sed -i "s|^registry_mirror = .*|registry_mirror = \"http://$MIRROR_IP:5000\"|" /etc/mvos/mvos.toml
+check "a reload refuses what it cannot change" sh -c '! mvos-controller --config /etc/mvos/mvos.toml reload'
+before=$(started)
+mvos restart | tee /tmp/restart
+check "the restart waits for the job" grep -q 'waiting for [1-9]' /tmp/restart
 # Two images nothing else here uses, one for each kind of client.
 cat > /tmp/gamma.yml <<'EOF'
-on: [push]
+on:
+  push:
+    paths: [.gitea/workflows/ci.yml]
 jobs:
   pull:
     runs-on: gamma
     steps:
       - run: docker pull busybox:1.37
       - run: mkdir c && printf 'FROM hello-world\n' > c/Dockerfile && buildctl build --frontend dockerfile.v0 --local context=c --local dockerfile=c
+      - run: printf '@STAGE=%s@\n' "$STAGE"
 EOF
 push gamma .gitea/workflows/ci.yml /tmp/gamma.yml
+sleep 15
+check "no other job is started meanwhile" test "$(names gamma)" = "$long_runner"
+check "nor is it cut short" test "$(started)" = "$before"
+push gamma go /dev/null
+restarted() { [ "$(started)" -gt "$before" ] && mvos status; }
+wait_for 300 "the restart" restarted
+pass "the same process has started over"
+check "the job it waited for succeeded, with the setting it began with" \
+  sh -c "[ '$(conclusion gamma long)' = success ] && echo '$(job_log gamma long | grep -o '@STAGE=[a-z]*@' | xargs)' | grep -q '@STAGE=one@'"
 wait_for 300 "gamma pull" done_job gamma pull
 check "the job using the remote mirror succeeded" test "$(conclusion gamma pull)" = success
+check "with the new setting" sh -c "echo '$(job_log gamma pull | grep -o '@STAGE=[a-z]*@' | xargs)' | grep -q '@STAGE=two@'"
 curl -sf "http://$MIRROR_IP:5000/v2/_catalog" > /tmp/catalog || true
 check "docker pulled through the remote mirror" grep -q '"library/busybox"' /tmp/catalog
 check "the builder pulled through the remote mirror" grep -q '"library/hello-world"' /tmp/catalog

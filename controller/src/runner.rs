@@ -23,27 +23,28 @@ const REFRESH: Duration = Duration::from_secs(3600);
 
 pub struct Shared {
     pub cfg: Config,
-    pub images: Images,
-    pub clients: Vec<Client>,
-    pub store: Option<Store>,
+    pub images: Arc<Images>,
+    /// One per repo.
+    pub clients: Vec<Arc<Client>>,
+    pub store: Option<Arc<Store>>,
     pub host_id: String,
+    /// One per repo, for as long as it is there: its certificates name the address.
+    pub builder_slots: Vec<u32>,
+    pub bake_slot: u32,
 }
 
 impl Shared {
-    /// Builders take the first slots, one per repo; then the bake slot.
     pub fn builder_slot(&self, repo: usize) -> u32 {
-        repo as u32
+        self.builder_slots[repo]
     }
-    pub fn bake_slot(&self) -> u32 {
-        self.cfg.repos.len() as u32
-    }
-    pub fn first_runner_slot(&self) -> u32 {
-        self.bake_slot() + 1
+
+    /// Whether this slot is not for runners.
+    pub fn reserves(&self, slot: u32) -> bool {
+        slot == self.bake_slot || self.builder_slots.contains(&slot)
     }
 
     pub fn flavor(&self, repo: usize, pool: usize) -> Flavor {
-        let p = &self.cfg.repos[repo].pools[pool];
-        Flavor { vcpus: p.vcpus, memory_mib: p.memory_mib, disk_gib: p.disk_gib, nested: p.nested_virtualization }
+        Flavor::of(&self.cfg.repos[repo].pools[pool])
     }
 
     fn certs(&self, repo: usize) -> Result<Bundle> {

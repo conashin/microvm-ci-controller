@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::config::Global;
+use crate::config::{Global, Pool};
 use crate::sys::run;
 use crate::vm::{self, Disks, GuestEvent, Size, Vm, path_str};
 
@@ -20,6 +20,10 @@ pub struct Flavor {
 }
 
 impl Flavor {
+    pub fn of(p: &Pool) -> Self {
+        Self { vcpus: p.vcpus, memory_mib: p.memory_mib, disk_gib: p.disk_gib, nested: p.nested_virtualization }
+    }
+
     pub fn size(&self) -> Size {
         Size { vcpus: self.vcpus, memory_mib: self.memory_mib, nested: self.nested }
     }
@@ -29,6 +33,8 @@ pub struct Images {
     g: Global,
     /// Hash over kernel, root filesystem, VMM binary, host kernel and CPU.
     fingerprint: String,
+    /// Held while a blank disk is made, as several VMs may want the same one.
+    blank: tokio::sync::Mutex<()>,
 }
 
 fn hash_file(path: &Path, into: &mut Sha256) -> Result<()> {
@@ -81,16 +87,17 @@ impl Images {
         let cpuinfo = tokio::fs::read_to_string("/proc/cpuinfo").await.context("reading /proc/cpuinfo")?;
         hash.update(cpu_identity(&cpuinfo));
         hash.update(vm::BOOT_ARGS);
-        Ok(Images { g: g.clone(), fingerprint: hex::encode(hash.finalize()) })
+        Ok(Images { g: g.clone(), fingerprint: hex::encode(hash.finalize()), blank: Default::default() })
     }
 
     /// For tests that start no VM.
     #[cfg(test)]
     pub fn none(g: &Global) -> Images {
-        Images { g: g.clone(), fingerprint: String::new() }
+        Images { g: g.clone(), fingerprint: String::new(), blank: Default::default() }
     }
 
     pub async fn blank_disk(&self, gib: u32) -> Result<PathBuf> {
+        let _guard = self.blank.lock().await;
         let path = self.g.state_dir.join("images").join(format!("scratch-{gib}g.ext4"));
         if !path.exists() {
             let tmp = path.with_extension("new");
@@ -117,13 +124,17 @@ impl Images {
         Ok(())
     }
 
+    pub fn is_baked(&self, flavor: Flavor) -> bool {
+        self.snapshot_dir(flavor).join("vmstate").exists()
+    }
+
     /// Cold boot one VM to the point where the guest agent waits for its
     /// metadata, and snapshot it. No credential exists at that point.
     pub async fn bake(&self, flavor: Flavor, slot: u32) -> Result<()> {
-        let dir = self.snapshot_dir(flavor);
-        if dir.join("vmstate").exists() {
+        if self.is_baked(flavor) {
             return Ok(());
         }
+        let dir = self.snapshot_dir(flavor);
         tracing::info!(?flavor, "baking snapshot");
         let tmp = dir.with_extension("new");
         vm::remove_dir(&tmp).await?;

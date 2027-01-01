@@ -42,7 +42,7 @@ lxc.cap.drop: mac_admin mac_override sys_module sys_rawio sys_time
 ```sh
 ./preflight-pve.sh 101
 pct start 101
-pct push 101 mvos-0.4.0.tar.gz /root/mvos-0.4.0.tar.gz
+pct push 101 mvos-0.5.0.tar.gz /root/mvos-0.5.0.tar.gz
 pct enter 101
 . /etc/profile                    # 在容器裡執行：pct enter 的 PATH 少了 /usr/local/bin；接著照第 2 節安裝
 ```
@@ -54,7 +54,7 @@ pct enter 101
 ## 2. 安裝（L1 VM 或容器）
 
 ```sh
-tar -xzf mvos-0.4.0.tar.gz && cd mvos-0.4.0
+tar -xzf mvos-0.5.0.tar.gz && cd mvos-0.5.0
 ./preflight-l1.sh                 # 以 root 執行（提示字元為 #）；有 FAIL 就先處理
 ADMIN_CIDR=192.168.1.0/24 ./l1/install.sh
 ```
@@ -83,7 +83,7 @@ mvos-controller selftest
    Repo 屬於組織時，App 要建在該組織底下。
 2. 在 App 頁面記下 Client ID，按 Generate a private key 下載 `.pem`，放到 L1 的 `/etc/mvos/github-app.pem`（權限 600），其他副本刪除。
 3. 在 App 的 Install App 頁面安裝到帳號，選 Only select repositories，勾選要用的 Repo。
-4. 在 `mvos.toml` 把該 Repo 的 `token_file` 換成下面這行，再重啟控制器。多個 Repo 可共用同一個 App。
+4. 在 `mvos.toml` 把該 Repo 的 `token_file` 換成下面這行，再執行 `mvos-controller reload`。多個 Repo 可共用同一個 App。
 
 ```toml
 github_app = { id = "Iv23li...", private_key_file = "/etc/mvos/github-app.pem" }
@@ -100,7 +100,21 @@ rc-service mvos-controller start
 mvos-controller status            # 詳細記錄在 /var/log/mvos/controller.log
 ```
 
-改設定後 `rc-service mvos-controller restart`。重啟會中斷執行中的 job。
+**改設定後**，依改動的內容擇一執行：
+
+| 指令 | 適用 | 執行中的 job |
+|---|---|---|
+| `mvos-controller reload` | 新增、移除、修改 `[[repo]]`；`[global]` 的 `max_runners`、`memory_budget_mib`、`scale_down_delay_seconds`、`idle_max_age_minutes` | 不受影響 |
+| `mvos-controller restart` | 所有設定 | 先跑完才重啟；等待期間不接新 job，新 job 在平台上排隊 |
+| `rc-service mvos-controller restart` | 所有設定，立即生效 | **會中斷** |
+
+- `reload` 只動有變更的 Repo：執行中的 job 用舊設定跑完，閒置的 runner 換成新設定的，其他 Repo 的 runner 保留。移除的 Repo 等 job 跑完才消失。
+  新規格的快照先在背景做好才切換；設定有錯、快照做不出來時，維持原本的設定並顯示原因。
+- `reload` 遇到它不能改的設定會拒絕，並提示改用 `restart`。`provider` 與 `api_url` 也屬於這一類。
+- 換成另一個 token 檔或 App 時，舊的憑證要等執行中的 job 結束後再撤銷，否則讀不到那些 job 的結果。
+- 進度與結果顯示在 `mvos-controller status`。`restart` 等待時若設定檔被改壞，會取消重啟並繼續以原本的設定運作。
+- `reload` 後不再使用的快照，下次啟動時才刪除。
+
 **更換 token 不用重啟**：先把新 token 寫進原本的 token 檔，再到平台撤銷舊的；舊 token 被拒絕（401）時，控制器會改用檔案裡的新 token。
 
 Builder 會把用完的閒置記憶體還給 L1（guest 的 page cache 除外；閒置超過 `idle_timeout_minutes` 關機才全部釋放）。
@@ -116,7 +130,7 @@ Builder 會把用完的閒置記憶體還給 L1（guest 的 page cache 除外；
 | `"local"` | L1 上的 `mvos-registry` 服務；快取在 `/var/lib/mvos-registry`，保留 7 天 |
 | `"http(s)://主機[:port]"` | 您自己的 mirror。區網位址請用 IP（guest 用公用 DNS），控制器會自動放行該 IP:port |
 
-- 改完 `rc-service mvos-controller restart`。舊的遠端 IP 放行規則要 `rc-service nftables restart` 才移除。
+- 改完執行 `mvos-controller restart`。舊的遠端 IP 放行規則要 `rc-service nftables restart` 才移除。
 - mirror 連不上時會退回直接連 Docker Hub。
 - 只快取 Docker Hub；`ghcr.io` 等其他 registry 照舊直連。`docker/setup-buildx-action` 建立的獨立 builder 不會用到這個設定。
 - 不要在 `/etc/mvos-registry/config.yml` 填上游帳密：該帳號的私有映像會讓所有 job 都拉得到。

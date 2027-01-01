@@ -28,7 +28,7 @@ pub async fn run(shared: &Shared) -> Result<()> {
 
 async fn rounds(shared: &Shared, flavor: Flavor, rounds: usize) -> Result<()> {
     let g = &shared.cfg.global;
-    let slot = shared.bake_slot();
+    let slot = shared.bake_slot;
     let cold = g.restore == RestoreMode::Cold;
     if !cold {
         let started = Instant::now();

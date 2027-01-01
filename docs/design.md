@@ -113,6 +113,17 @@ Firecracker 不會自行隱藏 CPU 的虛擬化功能：宿主的 KVM 開著 `ne
 
 控制器每輪把狀態寫進 `status.json`（先寫暫存檔再改名），`mvos-controller status` 只讀檔：不開監聽埠，也不碰控制器的鎖。
 
+## 改設定而不中斷 job
+
+`mvos-controller reload` / `restart` 先檢查設定檔，再以 SIGHUP / SIGUSR1 通知控制器，結果從 `status.json` 讀回。
+
+- **每個 runner 保有啟動時的設定**（自己的 `Arc<Shared>`），所以換設定不影響執行中的 job。控制器只改變「想要哪些 runner」。
+- **離開中的 pool**：被移除或規格改變的 pool 以 `max = 0` 留在清單尾端，不收新 job，最後一個 runner 結束後才刪除。只改 `max`、`min_idle` 時沿用原本的 runner。
+- **Builder 的 slot 跟著 Repo**，不再等於它在設定檔裡的順序：憑證綁定 slot 的位址，順序變動不能影響還在使用的 Builder。
+- **先備妥再切換**：bucket 與新規格的快照在背景完成後才換上新設定，任何一步失敗就維持原狀。做快照的 VM 也計入 `memory_budget_mib`。
+- **不能熱重載的部分**（儲存、Builder、webhook、更新、映像路徑等）在啟動時只建立一次，改動會被拒絕，要用 `restart`。
+- **`restart` 在原行程 `exec` 自己**，而不是結束後由 supervise-daemon 拉起：重啟次數不會累積到它的上限，手動執行時也能用。
+
 ## 主機與 Guest 的通訊
 
 不開任何監聽埠。
